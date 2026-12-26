@@ -2,7 +2,7 @@
 all: backend frontend
 
 setup:
-	./scripts/blood pkg fetch --frozen
+	./scripts/blood pkg fetch
 
 backend: setup
 	mkdir -p target

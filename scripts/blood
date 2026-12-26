@@ -26,7 +26,7 @@ else
     esac
     directory="$root/target/blood-$version-$platform"
     compiler="$directory/blood"
-    if [ ! -x "$compiler" ]; then
+    if [ ! -x "$compiler" ]; then (
         mkdir -p "$root/target"
         stage=$(mktemp -d "$root/target/.blood-install.XXXXXX")
         trap 'rm -rf -- "$stage"' EXIT
@@ -42,6 +42,7 @@ else
         tar -xzf "$stage/$archive" -C "$stage/compiler"
         test -x "$stage/compiler/blood" && test -f "$stage/compiler/std-store/sysroot.k2"
         mv "$stage/compiler" "$directory"
+    )
     fi
 fi
 case "$("$compiler" version)" in

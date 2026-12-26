@@ -46,6 +46,7 @@ jobs:
       - name: Check and test Blood
         run: |
           make check
+          git diff --exit-code -- package.lock
           ./scripts/blood test --release --engine native
       - name: Exercise the compiled gateway and local upstreams
         run: make integration
