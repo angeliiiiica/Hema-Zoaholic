@@ -1,0 +1,278 @@
+namespace zoaholic.routing
+
+// A single request, including all fallback groups and credential preflights,
+// may only consume this many attempts.
+priv const MAX_ATTEMPTS: u64 = 500
+
+priv fn ordered_weight(a: Candidate, b: Candidate) -> Ordering {
+    if a.weight > b.weight { return .Less }
+    if a.weight < b.weight { return .Greater }
+    .Equal
+}
+
+priv fn next_turn(mut state: State, id: str, count: u64) -> u64 {
+    if count <= 1 { return 0 }
+    if state.turns.len() >= MAX_SUBJECTS && !state.turns.contains(id) { state.turns = Map.new() }
+    let turn = (state.turns.lookup(id) ?? 0) % count
+    state.turns.insert(id.clone(), (turn + 1) % count)
+    turn
+}
+
+priv fn next_draw(mut state: State, bound: u64) -> u64 {
+    if bound <= 1 { return 0 }
+    let rng = std.rand.seeded(state.seed)
+    let draw = rng.below(bound)
+    state.seed = rng.next()
+    draw
+}
+
+/// Smooth weighted round robin gives one first choice per request. Avoid
+/// expanding weight slots into duplicate attempts or unbounded arrays.
+priv fn weighted(mut state: State, members: Vec<Candidate>, id: str, lottery: bool) -> u64 {
+    let total: i64 = 0
+    let chosen: u64 = 0
+    let best = std.i64.MIN
+    for i in 0..members.len() {
+        let weight = members[i].weight
+        if weight <= 0 { continue }
+        total += weight
+        if lottery { continue }
+        let label = "$id:$i"
+        let value = (state.credits.lookup(label) ?? 0) + weight
+        if value > best {
+            best = value
+            chosen = i
+        }
+        state.credits.insert(label, value)
+    }
+    if total == 0 { return next_turn(mut state, id, members.len()) }
+    if lottery {
+        let draw = next_draw(mut state, total.to_u64()).to_i64()
+        for i in 0..members.len() {
+            draw -= members[i].weight
+            if draw < 0 { return i }
+        }
+    }
+    state.credits.insert("$id:$chosen", best - total)
+    chosen
+}
+
+priv fn smart_order(state: State, inv: Inventory, members: Vec<Candidate>, model: str, cursor: u64) -> u64 {
+    let chosen = cursor
+    let score: i64 = -1
+    for offset in 0..members.len() {
+        let slot = (cursor + offset) % members.len()
+        let name = inv.channels[members[slot].slot].name
+        let value = state.health.lookup(channel_ref(name, model)) ?? 500
+        if value > score {
+            score = value
+            chosen = slot
+        }
+    }
+    chosen
+}
+
+priv fn group_order(mut state: State, inv: Inventory, mut group: Vec<Candidate>, access: Access,
+                    model: str, algorithm: str) -> u64 {
+    if group.len() <= 1 { return 0 }
+    if algorithm == "random" {
+        for i in 0..group.len() { group.swap(i, i + next_draw(mut state, group.len() - i)) }
+        return 0
+    }
+    group.sort_by(ordered_weight)
+    let signature = "${access.key_id.len()}:${access.key_id}:${model.len()}:$model:$algorithm:${group[0].priority}:"
+    for member in group {
+        let name = inv.channels[member.slot].name
+        signature.push("${name.len()}:$name:${member.weight}:")
+    }
+    let id = fingerprint(signature)
+    if algorithm == "lottery" || algorithm == "weighted_round_robin" ||
+        (algorithm == "fixed_priority" && group[0].weight > 0) {
+        if state.credits.len() > MAX_SUBJECTS { state.credits = Map.new() }
+        let selected = weighted(mut state, group, id, algorithm == "lottery")
+        if group[0].weight <= 0 { return selected }
+        // Move just the chosen primary. Unweighted fallback providers must
+        // never jump ahead of another positive-weight provider on retry.
+        group.swap(0, selected)
+        return 0
+    }
+    if algorithm == "round_robin" || algorithm == "smart_round_robin" {
+        let cursor = next_turn(mut state, id, group.len())
+        if algorithm == "smart_round_robin" { return smart_order(state, inv, group, model, cursor) }
+        return cursor
+    }
+    0
+}
+
+priv fn initial_key(mut state: State, ch: Channel, access: Access) -> u64 {
+    let size = ch.secrets.len()
+    if size < 2 { return 0 }
+    let algorithm = lower(zoaholic.json.text(ch.prefs, "api_key_schedule_algorithm"))
+    if algorithm == "fixed_priority" { return 0 }
+    if algorithm == "random" { return next_draw(mut state, size) }
+    if algorithm == "sticky_ip" && !access.client_ip.is_empty() {
+        let digest = std.crypto.sha256(access.client_ip)
+        let n: u64 = 0
+        for i in 0..8u64 { n = n * 256 + digest[i].to_u64() }
+        return n % size
+    }
+    let turn = (state.turns.lookup("pool:${ch.pool}") ?? 0) % size
+    if algorithm == "smart_round_robin" {
+        let best: i64 = -1
+        let choice = turn
+        for i in 0..size {
+            let slot = (i + turn) % size
+            let value = state.health.lookup(key_reference(ch.pool, ch.secrets[slot])) ?? 500
+            if value > best {
+                choice = slot
+                best = value
+            }
+        }
+        return choice
+    }
+    turn
+}
+
+priv struct RoutingRequest {
+    priv request: Request
+    priv retry: bool
+    priv now: i64
+    priv multiple: bool
+}
+
+priv fn append_routes(mut state: State, mut plan: Plan, req: RoutingRequest, access: Access,
+                      ch: Channel, upstream: str, oauth: str, local: LocalKeys) {
+    if req.multiple && in_cooldown(state, channel_ref(ch.name, req.request.model), req.now) {
+        plan.attempts += 1
+        plan.status = 503
+        plan.error = "Upstream providers are cooling down"
+        return
+    }
+    let count = if ch.byok { 1u64 } else { ch.secrets.len() }
+    let cursor = initial_key(mut state, ch, access)
+    let first = plan.routes.len()
+    let budget = std.num.min(count, MAX_ATTEMPTS - plan.attempts)
+    for i in 0..budget {
+        plan.attempts += 1
+        let slot = (i + cursor) % count
+        let prepared = if ch.byok {
+            make_route(ch, access.byok, access.global_prefs, req.request, upstream)
+        } else {
+            make_route(ch, ch.secrets[slot], access.global_prefs, req.request, upstream, req.now, oauth)
+        }
+        let .Some(route) = prepared else {
+            if oauth_engine(engine_for(ch, upstream)) {
+                plan.status = 503
+                plan.error = "No usable upstream account"
+            }
+            continue
+        }
+        if !outbound_allowed(local, route) { continue }
+        if in_cooldown(state, route.key_ref, req.now) {
+            plan.status = 429
+            plan.error = "Upstream credentials are unavailable"
+            continue
+        }
+        route.retry = req.retry
+        route.estimate = req.request.estimate
+        route.final_key = false
+        route.key_cursor = (slot + 1) % count
+        if !req.multiple { route.channel_cooldown = 0 }
+        let .Some(limits) = upstream_limits(route) else { continue }
+        let too_long = for item in limits {
+            if item.metric == "tpr" && req.request.estimate.to_f64() > item.amount { break true }
+        } else { false }
+        if too_long {
+            plan.status = 413
+            plan.error = "Input exceeds the provider token limit"
+            continue
+        }
+        plan.routes.push(route)
+    }
+    if plan.routes.len() > first && budget == count {
+        let last = plan.routes.len() - 1
+        plan.routes[last].final_key = true
+    }
+}
+
+priv fn valid_model(request: Request) -> bool {
+    let model = request.model
+    if model.trim().is_empty() || model.len() > 2048 || !safe_text(model) ||
+       model.contains("..") || model.contains("\\") || model.contains("?") || model.contains("#") { return false }
+    if request.dialect == "gemini" {
+        let encoded = lower(model)
+        if encoded.contains("%2e") || encoded.contains("%2f") || encoded.contains("%5c") { return false }
+    }
+    true
+}
+
+pub fn plan(mut state: State, config: str, access: Access, request: Request, now_ms: i64, oauth: str = "{}") -> Plan {
+    let model = request.model
+    if access.status != 200 || access.chain.is_empty() { return Plan { status: 403, error: "Access denied" } }
+    if !valid_model(request) { return Plan { status: 400, error: "Invalid model" } }
+    let inv = inventory(config)
+    if private_identifier(inv.local, model) || local_token(inv.local, access.byok) { return Plan {} }
+    let found = candidates(inv, access, model)
+    let selected = access.clone()
+    if found.is_empty() && request.allow_delegation {
+        // Use one complete access path for a request. A failed admission
+        // must not retry under another key's identity or quota.
+        for path in delegated_scopes(config, inv.local, access) {
+            let choices = candidates(inv, path.access, model)
+            if choices.is_empty() { continue }
+            found = choices
+            selected = path.access.clone()
+            break
+        }
+    }
+    if found.is_empty() { return Plan {} }
+    let .Some(limits) = policy_limits(selected) else { return Plan { status: 403, error: "Invalid access policy" } }
+    if !admit(mut state, limits, model, access.client_ip, request.estimate, now_ms) {
+        return Plan { status: 429, error: "Rate limit or quota exceeded" }
+    }
+    let prefs = caller_preferences(selected)
+    let algorithm = lower(preferred(prefs, access.global_prefs, "SCHEDULING_ALGORITHM"))
+    if algorithm.is_empty() { algorithm = "fixed_priority" }
+    if state.seed == 0 { state.seed = std.num.max(now_ms, 1).to_u64() }
+    let retry = zoaholic.json.flag(prefs, "AUTO_RETRY", zoaholic.json.flag(access.global_prefs, "AUTO_RETRY", true))
+    if selected.chain.len() != access.chain.len() {
+        for level in selected.chain {
+            if !zoaholic.json.flag(level.prefs, "AUTO_RETRY", true) { retry = false }
+        }
+    }
+    let req = RoutingRequest {
+        request: request.clone(), now: now_ms, multiple: found.len() > 1,
+        retry,
+    }
+    let result = Plan {}
+    let start: u64 = 0
+    while start < found.len() && result.attempts < MAX_ATTEMPTS {
+        let end = start + 1
+        while end < found.len() && found[end].priority == found[start].priority { end += 1 }
+        let group = found.slice(start, end)
+        let first = group_order(mut state, inv, mut group, access, model, algorithm)
+        for offset in 0..group.len() {
+            if result.attempts >= MAX_ATTEMPTS { break }
+            let item = group[(first + offset) % group.len()]
+            append_routes(mut state, mut result, req, access, inv.channels[item.slot], item.upstream, oauth, inv.local)
+        }
+        start = end
+    }
+    if !result.routes.is_empty() {
+        result.status = 200
+        result.error = ""
+        if selected.chain.len() != access.chain.len() { result.delegated_limits = extra_limits(access, limits) }
+    }
+    result
+}
+
+/// Only attempts that will actually reach the transport spend a provider
+/// rate-limit slot or advance a shared credential pool.
+pub fn begin(mut state: State, route: Route, now_ms: i64) -> bool {
+    if route.byok { return true }
+    if !live_reference(state, route.key_ref) || in_cooldown(state, route.key_ref, now_ms) { return false }
+    let .Some(limits) = upstream_limits(route) else { return false }
+    if !admit(mut state, limits, route.model, "", route.estimate, now_ms) { return false }
+    state.turns.insert("pool:${route.pool}", route.key_cursor)
+    true
+}

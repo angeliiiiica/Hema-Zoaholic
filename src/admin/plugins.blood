@@ -1,0 +1,98 @@
+namespace zoaholic.admin
+
+/// Native interceptors are linked into the executable. A toggle updates the
+/// same preference that request execution consults, without loading code.
+priv const INTERCEPTORS: str = r#"[
+    {"name":"gemini_empty_retry","description":"重试没有生成内容的 Gemini 请求","stages":["request"],"params_schema":[{"key":"retries","label":"最大重试次数","type":"number","default":3,"min":1,"max":10}]},
+    {"name":"content_filter_retry","description":"处理上游返回的 content_filter 状态","stages":["request"],"params_schema":[{"key":"retries","label":"最大重试次数","type":"number","default":1,"min":1,"max":10}]},
+    {"name":"post_body_parameter_filter","description":"按允许或排除列表过滤上游请求字段","stages":["request"],"params_schema":[{"key":"mode","label":"过滤模式","type":"select","default":"deny","serialize":"key_value","options":[{"value":"deny","label":"移除指定字段"},{"value":"allow","label":"仅保留指定字段"}]},{"key":"deny","label":"移除字段","type":"textarea"},{"key":"allow","label":"保留字段","type":"textarea"}],"provider_config":{"key":"post_body_parameter_filter","type":"json","title":"参数过滤规则"}},
+    {"name":"strip_cache_control","description":"移除请求中的 cache_control 标记","stages":["inbound"]},
+    {"name":"image_filter","description":"从请求中移除图片输入","stages":["request"],"params_schema":[{"key":"mode","label":"过滤模式","type":"select","default":"","options":[{"value":"","label":"添加提示"},{"value":"quiet","label":"静默移除"}]},{"key":"placeholder","label":"占位文本","type":"text"}]},
+    {"name":"oai_tier","description":"读取上游用量分级信息","stages":["response","balance"]},
+    {"name":"force_stream","description":"使用上游流式响应","stages":["request"]},
+    {"name":"claude_thinking","description":"处理 Claude 推理内容","stages":["request","response"]},
+    {"name":"deepseek_thinking_backfill","description":"补全多轮工具调用所需的推理字段","stages":["request"]},
+    {"name":"error_mask","description":"以统一提示替换上游错误详情","stages":["response"],"params_schema":[{"key":"message","label":"替换提示语","type":"text"}]}
+]"#
+
+priv fn disabled_plugins(config: str) -> Vec<str> {
+    let prefs = zoaholic.json.get(config, "preferences")
+    let names: Vec<str> = []
+    for raw in zoaholic.json.items(zoaholic.json.get(prefs, "disabled_plugins")) {
+        let name = zoaholic.json.unquote(raw)
+        if !name.is_empty() && !names.contains(name) { names.push(move name) }
+    }
+    names
+}
+
+priv fn plugin_entry(info: str, enabled: bool) -> str {
+    let name = zoaholic.json.text(info, "name")
+    let meta = r#"{"category":"interceptors"}"#
+    for field in ["params_schema", "provider_config"] {
+        meta = zoaholic.json.set(meta, field, zoaholic.json.get(info, field))
+    }
+    let row = "{\"name\":${zoaholic.json.quote(name)},\"plugin_name\":${zoaholic.json.quote(name)},\"enabled\":$enabled,\"source\":\"native\",\"metadata\":$meta,\"description\":${zoaholic.json.get(info, "description")}}"
+    let extensions: Vec<str> = []
+    for raw in zoaholic.json.items(zoaholic.json.get(info, "stages")) {
+        let stage = zoaholic.json.unquote(raw)
+        let kind = if stage == "balance" { "balance_enrichers" } else { "interceptors" }
+        let field = if stage == "balance" { kind.clone() } else { "${stage}_interceptors" }
+        let id = "${name}_$stage"
+        let entry = "{\"id\":${zoaholic.json.quote(id)},\"plugin_name\":${zoaholic.json.quote(name)},\"enabled\":$enabled,\"metadata\":{\"stage\":$raw}}"
+        row = zoaholic.json.set(row, field, "[$entry]")
+        extensions.push("$kind:$id")
+    }
+    zoaholic.json.set(row, "extensions", std.json.encode(extensions))
+}
+
+priv fn plugin_toggle(config: str, info: str, enabled: bool) -> Reply {
+    let name = zoaholic.json.text(info, "name")
+    let disabled: Vec<str> = []
+    for existing in disabled_plugins(config) {
+        if existing != name { disabled.push(existing.clone()) }
+    }
+    if !enabled { disabled.push(name.clone()) }
+    let patch = "{\"preferences\":{\"disabled_plugins\":${std.json.encode(disabled)}}}"
+    let result = update_config(patch, config)
+    if result.status == 200 {
+        result.body = "{\"success\":true,\"plugin\":${plugin_entry(info, enabled)}}"
+    }
+    result
+}
+
+priv fn plugin_route(method: str, path: str, config: str) -> Reply {
+    let disabled = disabled_plugins(config)
+    let rows: Vec<str> = []
+    let entries: Vec<str> = []
+    let active: u64 = 0
+    for info in zoaholic.json.items(INTERCEPTORS) {
+        let name = zoaholic.json.text(info, "name")
+        let route = "/v1/plugins/$name"
+        if method == "POST" && (path == "$route/enable" || path == "$route/disable") {
+            return plugin_toggle(config, info, path == "$route/enable")
+        }
+        let enabled = !disabled.contains(name)
+        let row = plugin_entry(info, enabled)
+        if path == route && method == "GET" { return ok(move row) }
+        if enabled {
+            active += 1
+            for item in zoaholic.json.items(zoaholic.json.get(row, "extensions")) {
+                entries.push("{\"id\":$item,\"plugin_name\":${zoaholic.json.quote(name)},\"extension_point\":\"interceptors\",\"enabled\":true}")
+            }
+        }
+        rows.push(move row)
+    }
+    let stats = "{\"plugins\":${rows.len()},\"active_plugins\":$active,\"extensions\":${entries.len()}}"
+    if method == "GET" {
+        match path {
+            "/v1/plugins" => return ok("{\"plugins\":${zoaholic.json.array(rows)},\"total\":${rows.len()}}"),
+            "/v1/plugins/interceptors" => return ok("{\"interceptor_plugins\":${zoaholic.json.array(rows)},\"total\":${rows.len()},\"stats\":$stats}"),
+            "/v1/plugins/status" => return ok("{\"initialized\":true,\"loader\":{\"plugin_dirs\":[]},\"stats\":$stats}"),
+            "/v1/plugins/extensions" => return ok("{\"extensions\":{\"interceptors\":${zoaholic.json.array(entries)}},\"stats\":$stats}"),
+            "/v1/plugins/extension-points" => return ok(r#"{"extension_points":[{"name":"interceptors","type":"native","description":"Built-in request and response hooks","required_methods":[],"optional_methods":[],"singleton":false,"priority_support":false}]}"#),
+            _ => return problem(404, "Plugin not found"),
+        }
+    }
+    if path.ends_with("/enable") || path.ends_with("/disable") { return problem(404, "Plugin not found") }
+    problem(501, "Native plugins cannot be uploaded, reloaded or deleted at runtime")
+}

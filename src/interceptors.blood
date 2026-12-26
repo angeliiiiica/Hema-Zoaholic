@@ -1,0 +1,214 @@
+namespace zoaholic
+
+/// Resolve built-in interceptors without importing arbitrary code in the
+/// server. A global disable always wins over a per-channel opt-in.
+priv fn plugin(config: str, route: zoaholic.routing.Route, name: str) -> Option<str> {
+    let global = zoaholic.json.get(config, "preferences")
+    zoaholic.routing.plugin_options(route.preferences, global, name)
+}
+
+priv fn masked_error(config: str, route: zoaholic.routing.Route) -> str {
+    let .Some(msg) = plugin(config, route, "error_mask") else { return "" }
+    if msg.trim().is_empty() { "The upstream service returned an error. Please try again later." }
+    else { msg[0..msg.floor_char_boundary(std.num.min(msg.len(), 1024u64))].clone() }
+}
+
+priv fn is_image(block: str) -> bool {
+    let kind = zoaholic.json.text(block, "type")
+    if kind == "image_url" || kind == "image" || kind == "input_image" || kind == "output_image" { return true }
+    for k in ["inlineData", "fileData", "inline_data", "file_data"] {
+        let data = zoaholic.json.get(block, k)
+        if zoaholic.json.text(data, "mimeType").starts_with("image/") ||
+           zoaholic.json.text(data, "mime_type").starts_with("image/") { return true }
+    }
+    false
+}
+
+priv fn filter_pictures(input: str, option: str, dialect: str) -> str {
+    let gemini = dialect == "gemini"
+    let field = if gemini { "contents" } else if dialect == "responses" { "input" } else { "messages" }
+    let part = if gemini { "parts" } else { "content" }
+    let raw = zoaholic.json.get(input, field)
+    if !raw.starts_with("[") { return input.clone() }
+    let rows = zoaholic.json.items(raw)
+    let placeholder = if option.is_empty() { "[图片已过滤]" } else { option.clone() }
+    let quiet = std.text.ascii_lower_str(placeholder) == "quiet"
+    let placeholder_text = if quiet { "\"\"" } else { zoaholic.json.quote(placeholder) }
+    for row in mut rows {
+        let values = zoaholic.json.get(row, part)
+        if !values.starts_with("[") { continue }
+        let kept: Vec<str> = []
+        let removed = false
+        for block in zoaholic.json.items(values) {
+            if is_image(block) { removed = true }
+            else { kept.push(block.clone()) }
+        }
+        if !removed { continue }
+        if !quiet || kept.is_empty() {
+            let kind = if dialect == "responses" { "input_text" } else { "text" }
+            if gemini { kept.push("{\"text\":$placeholder_text}") }
+            else { kept.push("{\"type\":\"$kind\",\"text\":$placeholder_text}") }
+        }
+        row = zoaholic.json.set(row, part, zoaholic.json.array(kept))
+    }
+    zoaholic.json.set(input, field, zoaholic.json.array(rows))
+}
+
+priv fn backfill(body: str, filler: str, claude: bool) -> str {
+    if zoaholic.json.text(zoaholic.json.get(body, "thinking"), "type") == "disabled" { return body.clone() }
+    let raw = zoaholic.json.get(body, "messages")
+    if !raw.starts_with("[") { return body.clone() }
+    let rows = zoaholic.json.items(raw)
+    let quoted = zoaholic.json.quote(filler)
+    for row in mut rows {
+        if zoaholic.json.text(row, "role") != "assistant" { continue }
+        if !claude && zoaholic.json.get(row, "reasoning_content").is_empty() {
+            row = zoaholic.json.set(row, "reasoning_content", quoted)
+        }
+        let content = zoaholic.json.get(row, "content")
+        if !claude && !content.starts_with("[") { continue }
+        let parts = zoaholic.json.items(content)
+        let found = false
+        for block in parts {
+            let kind = zoaholic.json.text(block, "type")
+            if kind == "thinking" || kind == "redacted_thinking" { found = true }
+        }
+        if found { continue }
+        let values: Vec<str> = ["{\"type\":\"thinking\",\"thinking\":$quoted}"]
+        if content.starts_with("\"") { values.push("{\"type\":\"text\",\"text\":$content}") }
+        for part in parts { values.push(part.clone()) }
+        row = zoaholic.json.set(row, "content", zoaholic.json.array(values))
+    }
+    zoaholic.json.set(body, "messages", zoaholic.json.array(rows))
+}
+
+priv fn thinking_mode(config: str, route: zoaholic.routing.Route) -> bool {
+    let name = std.text.ascii_lower_str(route.model)
+    (route.dialect == "chat" || route.dialect == "claude") && name.ends_with("-thinking") &&
+        (name.contains("claude") || name.contains("codewise")) && plugin(config, route, "claude_thinking").is_some()
+}
+
+priv fn prefill(body: str, route: zoaholic.routing.Route) -> str {
+    let model = route.model.strip_suffix("-thinking") ?? return body.clone()
+    let out = zoaholic.json.set(body, "model", zoaholic.json.quote(model))
+    let messages = zoaholic.json.items(zoaholic.json.get(out, "messages"))
+    if messages.is_empty() { return out }
+    let tail = messages[messages.len() - 1]
+    if zoaholic.json.text(tail, "role") != "assistant" || zoaholic.json.text(tail, "content") != "<thinking>" {
+        messages.push(r#"{"role":"assistant","content":"<thinking>"}"#)
+    }
+    if route.dialect == "chat" {
+        let reason = zoaholic.json.get(body, "reasoning")
+        let budget = std.num.clamp(zoaholic.json.integer(reason, "max_tokens", 32768), 1i64, 1048576i64)
+        out = zoaholic.json.set(out, "reasoning", zoaholic.json.set(reason, "max_tokens", "$budget"))
+        let tokens = std.num.clamp(zoaholic.json.integer(out, "max_completion_tokens", 4096), 1i64, 1048576i64)
+        out = zoaholic.json.set(out, "max_completion_tokens", "${budget + tokens}")
+    }
+    zoaholic.json.set(out, "messages", zoaholic.json.array(messages))
+}
+
+priv fn intercept_request(config: str, route: zoaholic.routing.Route, raw: str) -> str {
+    let body = raw.clone()
+    if plugin(config, route, "strip_cache_control").is_some() { body = zoaholic.routing.strip_cache(body, 0) }
+    if plugin(config, route, "image_filter") is .Some(mode) { body = filter_pictures(body, mode, route.dialect) }
+    if plugin(config, route, "deepseek_thinking_backfill") is .Some(filler) {
+        body = backfill(body, filler, route.dialect == "claude")
+    }
+    if thinking_mode(config, route) { body = prefill(body, route) }
+    body
+}
+
+priv fn retry_count(options: str, fallback: i64) -> i64 {
+    let opts = options.split("=")
+    let raw = opts.pop() ?? ""
+    let n = std.num.parse_i64(raw.trim()) ?? zoaholic.json.integer(options, "retries", fallback)
+    std.num.clamp(n, 1, 10)
+}
+
+/// Only responses with no delivered content are eligible. Resend the same
+/// authorized request without editing user messages or tool arguments.
+priv fn retry_limit(config: str, route: zoaholic.routing.Route, body: str) -> i64 {
+    if route.dialect == "gemini" && plugin(config, route, "gemini_empty_retry") is .Some(opt) {
+        let candidates = zoaholic.json.items(zoaholic.json.get(body, "candidates"))
+        if !zoaholic.json.get(body, "promptFeedback").is_empty() { return 0 }
+        let empty = true
+        for row in candidates {
+            let reason = zoaholic.json.text(row, "finishReason")
+            if !reason.is_empty() && reason != "STOP" { return 0 }
+            for part in zoaholic.json.items(zoaholic.json.get(zoaholic.json.get(row, "content"), "parts")) {
+                if !zoaholic.json.text(part, "text").is_empty() || !zoaholic.json.get(part, "functionCall").is_empty() ||
+                    !zoaholic.json.get(part, "inlineData").is_empty() { empty = false }
+            }
+        }
+        if empty { return retry_count(opt, 3) }
+    }
+    if plugin(config, route, "content_filter_retry") is .Some(opt) {
+        for row in zoaholic.json.items(zoaholic.json.get(body, "choices")) {
+            if zoaholic.json.text(row, "finish_reason") == "content_filter" { return retry_count(opt, 1) }
+        }
+    }
+    0
+}
+
+priv fn tier(tpm: i64, model: str) -> str {
+    match tpm {
+        500000 => "Tier 1",
+        1000000 => "Tier 2",
+        2000000 => "Tier 3",
+        4000000 => "Tier 4",
+        40000000 => if model.contains("gpt-5") { "Tier 5" } else { "" },
+        30000000 => if !model.contains("gpt-5") { "Tier 5" } else { "" },
+        _ => "",
+    }
+}
+
+/// Associate a rate-limit header with its issuing upstream credential only.
+/// The short-lived cache contains neither the credential nor any key prefix.
+priv struct Observation {
+    label: str
+    tpm: i64
+    at: i64
+}
+
+priv fn limit_key(headers: str) -> str {
+    for entry in zoaholic.json.fields(headers) {
+        if std.text.ascii_lower_str(entry.key) == "authorization" {
+            let auth = zoaholic.json.unquote(entry.value)
+            if auth.starts_with("Bearer ") && auth.len() > 7 {
+                return std.enc.hex_32(std.crypto.sha256(auth))
+            }
+        }
+    }
+    ""
+}
+
+priv fn note_tier(mut app: App, job: Job, now: i64) {
+    if job.index >= job.routes.len() || job.head.tpm <= 0 { return }
+    let route = job.routes[job.index]
+    if !plugin(app.config, route, "oai_tier").is_some() { return }
+    let label = tier(job.head.tpm, route.model)
+    let key = limit_key(route.headers)
+    if label.is_empty() || key.is_empty() { return }
+    if app.tiers.len() >= 4096 && !app.tiers.contains(key) {
+        let first = app.tiers.keys_view()[0].clone()
+        let _ = app.tiers.remove(first)
+    }
+    app.tiers.insert(key, Observation { label, tpm: job.head.tpm, at: now })
+}
+
+priv fn tiered_balance(body: str, observed: str) -> str {
+    if observed.is_empty() { return body.clone() }
+    zoaholic.json.merge(body, observed)
+}
+
+priv fn observed_limit(app: App, request: str, headers: str, now: i64) -> str {
+    let key = limit_key(headers)
+    if key.is_empty() {
+        let raw = zoaholic.json.text(request, "api_key")
+        if !raw.is_empty() { key = std.enc.hex_32(std.crypto.sha256("Bearer $raw")) }
+    }
+    if key.is_empty() { return "" }
+    let .Some(info) = app.tiers.get_view(key) else { return "" }
+    if now < info.at || now - info.at > 3600000 { return "" }
+    "{\"tier\":${zoaholic.json.quote(info.label)},\"tpm\":${info.tpm},\"updated_at\":${info.at / 1000}}"
+}

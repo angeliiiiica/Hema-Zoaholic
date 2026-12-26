@@ -1,0 +1,100 @@
+namespace zoaholic.admin
+
+priv fn report(path: str, query: str) -> Reply {
+    let request = Request { path, query, config: CONTROL_FIXTURE, logs: LOG_FIXTURE, now: LOG_NOW, ..blank_request() }
+    stats_route(request)
+}
+
+test "analytics summaries use the full window without exposing credentials" {
+    let base = "/v1/stats/key_analytics"
+    let summary = report("$base/summary", r#"{"limit":"1"}"#)
+    assert summary.status == 200
+    let overview = zoaholic.json.get(summary.body, "summary")
+    assert zoaholic.json.integer(overview, "total_requests", 0) == 3
+    assert zoaholic.json.integer(overview, "active_keys", 0) == 2
+    let keys = zoaholic.json.items(zoaholic.json.get(summary.body, "data"))
+    assert keys.len() == 1
+    assert zoaholic.json.number(keys[0], "success_rate", 0.0) == 50.0
+    let hash = key_hash("fixture-leaf")
+    assert zoaholic.json.text(keys[0], "key_hash") == hash
+    let detail = report("$base/$hash", "{}")
+    assert detail.status == 200
+    assert zoaholic.json.valid(detail.body)
+    assert !detail.body.contains("fixture-leaf")
+    assert zoaholic.json.items(zoaholic.json.get(detail.body, "model_distribution")).len() == 2
+    assert zoaholic.json.items(zoaholic.json.get(detail.body, "recent_errors")).len() == 1
+    let empty = report("$base/$hash", r#"{"start_datetime":"1704070900"}"#)
+    assert empty.status == 404
+    assert zoaholic.json.text(empty.body, "detail") == "API key analytics target not found in the selected time range."
+    assert report("$base/$hash/ip", "{}").status == 422
+}
+
+test "usage analysis scopes stable key IDs and estimates refreshed prices" {
+    let path = "/v1/stats/usage_analysis"
+    let single = report(path, r#"{"api_key_id":"root"}"#)
+    let branch = report(path, r#"{"api_key_id":"root","key_scope":"branch"}"#)
+    assert zoaholic.json.items(zoaholic.json.get(single.body, "data")).len() == 1
+    assert zoaholic.json.items(zoaholic.json.get(branch.body, "data")).len() == 3
+    assert report(path, r#"{"api_key_id":"none"}"#).status == 404
+    assert report(path, r#"{"api_key_id":"root","key_scope":"unknown"}"#).status == 422
+    let prefs = r#"{"model_price":{"one":"2.0, 4.0"}}"#
+    let config = zoaholic.json.set(CONTROL_FIXTURE, "preferences", prefs)
+    let request = Request {
+        path, query: r#"{"provider":"p","model":"one"}"#, config, logs: LOG_FIXTURE, now: LOG_NOW,
+        ..blank_request()
+    }
+    let results = stats_route(request)
+    let list = zoaholic.json.items(zoaholic.json.get(results.body, "data"))
+    assert list.len() == 1
+    assert zoaholic.json.number(list[0], "recorded_cost", 0.0) == 0.00035
+    assert zoaholic.json.number(list[0], "total_cost", 0.0) == 0.00028
+}
+
+test "token usage ignores a different supplied key for non-admin callers" {
+    let reply = token_usage(r#"{"api_key_param":"fixture-root"}"#, CONTROL_FIXTURE, LOG_NOW, LOG_FIXTURE, "child")
+    assert reply.status == 200
+    let rows = zoaholic.json.items(zoaholic.json.get(reply.body, "usage"))
+    assert rows.len() == 2
+    let sum: i64 = 0
+    for row in rows { sum += zoaholic.json.integer(row, "total_tokens", -1) }
+    assert sum == 100
+    assert !reply.body.contains("fixture-root")
+    assert !reply.body.contains("fixture-leaf")
+    assert zoaholic.json.text(zoaholic.json.get(reply.body, "query_details"), "api_key_filter") == "self"
+}
+
+test "activity, rankings, model trends and backend logs match console contracts" {
+    let stats = report("/v1/stats", "{}")
+    assert stats.status == 200
+    assert zoaholic.json.items(zoaholic.json.get(stats.body, "channel_success_rates")).len() == 4
+    let active = report("/v1/stats/provider_activity", "{}")
+    assert zoaholic.json.integer(zoaholic.json.get(active.body, "activity"), "prior", 0) == 1704070800
+    let trend = report("/v1/stats/model_trend", "{}")
+    let hours = zoaholic.json.items(zoaholic.json.get(trend.body, "data"))
+    assert hours.len() == 2
+    assert zoaholic.json.integer(hours[0], "one", 0) == 2
+    let tokens = zoaholic.json.items(zoaholic.json.get(trend.body, "tokens_data"))
+    assert zoaholic.json.integer(tokens[0], "one", 0) == 130
+    let daily = report("/v1/stats/model_trend", r#"{"granularity":"day"}"#)
+    assert zoaholic.json.items(zoaholic.json.get(daily.body, "data")).len() == 1
+    let ranked_input = LOG_FIXTURE.replace(r#""id":2"#, r#""id":2,"provider_key_index":0"#)
+    let req = Request { path: "/v1/channel_key_rankings", query: r#"{"provider_name":"p"}"#,
+                        logs: ranked_input, config: CONTROL_FIXTURE, now: LOG_NOW, ..blank_request() }
+    let list = stats_route(req)
+    let rows = zoaholic.json.items(zoaholic.json.get(list.body, "rankings"))
+    assert rows.len() == 1
+    assert zoaholic.json.text(rows[0], "api_key") == "p #1"
+    let back = report("/v1/backend_logs", r#"{"level_group":"errors"}"#)
+    assert zoaholic.json.integer(back.body, "total", 0) == 1
+    assert !back.body.contains("hidden")
+}
+
+test "invalid ranges never silently broaden reports" {
+    let path = "/v1/stats/dashboard"
+    for query in [r#"{"hours":"0"}"#, r#"{"hours":"not-a-number"}"#,
+                  r#"{"start_datetime":"20","end_datetime":"10"}"#, r#"{"tz_offset_minutes":"841"}"#,
+                  r#"{"start_datetime":"bad input"}"#, r#"{"start_datetime":"1e99"}"#] {
+        let result = report(path, query)
+        assert result.status >= 400
+    }
+}

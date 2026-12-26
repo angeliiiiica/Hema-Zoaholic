@@ -1,0 +1,206 @@
+namespace zoaholic
+
+@derive(Copy, Eq)
+priv enum Purpose { Gateway, Catalog, TestChannel, InspectChannel }
+
+@derive(std.Json)
+priv struct Attempt {
+    provider: str
+    status_code: i32
+    success: bool
+    provider_key_index: i64
+    latency_ms: i64
+}
+
+priv struct Job {
+    id: str = ""
+    exchange: Option<zoaholic.admin.Exchange> = .None
+    purpose: Purpose
+    path: str
+    dialect: str
+    model: str
+    access: zoaholic.routing.Access
+    routes: Vec<zoaholic.routing.Route>
+    index: u64 = 0
+    epoch: u64
+    started: i64
+    payload: str = ""
+    upload: Upload = Upload {}
+    stream: bool = false
+    beta: str = ""
+    probe: zoaholic.admin.ChannelRequest = zoaholic.admin.ChannelRequest {}
+    answers: Vec<str> = []
+    history: Vec<Attempt> = []
+    tier_info: str = ""
+    extra_tries: i64 = 0
+    last_error: i32 = 429
+    first: i64 = 0
+    attempt: i64 = 0
+    activity: i64 = 0
+    handle: u64 = 0
+    provider_ws: zoaholic.ws.ProviderStream = zoaholic.ws.provider()
+    head: zoaholic.net.Head = zoaholic.net.Head {}
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    decoder: zoaholic.dialect.Stream = zoaholic.dialect.stream_with(zoaholic.dialect.Context { source: "chat", target: "chat", model: "" })
+    bedrock: zoaholic.routing.Bedrock = zoaholic.routing.new_bedrock()
+    media: zoaholic.routing.Media = zoaholic.routing.new_media()
+    usage: zoaholic.dialect.Usage = zoaholic.dialect.Usage {}
+    is_sse: bool = false
+    content_seen: bool = false
+    legacy_thinking: bool = false
+    bytes_received: u64 = 0
+    error_message: str = ""
+}
+
+priv fn render_catalog(data: str, model: str, dialect: str, mut out: zoaholic.net.Output) {
+    if model.is_empty() { out.json(200, data); return }
+    let gemini = dialect == "gemini"
+    let field = if gemini { "models" } else { "data" }
+    for row in zoaholic.json.items(zoaholic.json.get(data, field)) {
+        let found = if gemini { zoaholic.json.text(row, "name") == "models/$model" }
+                    else { zoaholic.json.text(row, "id") == model }
+        if found { out.json(200, row); return }
+    }
+    out.problem(404, "Model not found", dialect)
+}
+
+priv fn catalog_job(req: zoaholic.net.Request, move access: zoaholic.routing.Access, app: App,
+                    now: i64, mut out: zoaholic.net.Output) -> Option<Job> {
+    let dialect = if req.path.starts_with("/v1beta/") || req.path.starts_with("/v1/models/") ||
+                     !zoaholic.json.get(req.query, "key").is_empty() { "gemini" }
+                  else if req.anthropic { "claude" } else { "chat" }
+    let model = parse_model_path(req.path)
+    let routes = zoaholic.routing.discovery(app.config, access)
+    if routes.is_empty() {
+        render_catalog(zoaholic.routing.models(app.config, access, dialect), model, dialect, mut out)
+        return .None
+    }
+    .Some(Job { purpose: .Catalog, path: req.path.clone(), dialect, model, access, routes,
+                epoch: app.epoch, started: now })
+}
+
+priv fn channel_job(path: str, data: str, ip: str, mut app: App, now: i64,
+                    mut out: zoaholic.net.Output) -> Option<Job> {
+    let probe = zoaholic.admin.channel_request(path, data, app.config, now / 1000, app.oauth)
+    let tier_info = if path == "/v1/channels/balance" { observed_limit(app, data, probe.headers, now) } else { "" }
+    if !probe.error.is_empty() {
+        let reply = zoaholic.admin.channel_result(path, probe, 0, "", 0)
+        out.json(reply.status, tiered_balance(reply.body, tier_info))
+        return .None
+    }
+    let access = zoaholic.routing.admin_access(app.config, ip)
+    let model = probe.model.clone()
+    let payload = probe.payload.clone()
+    let upstream_stream = zoaholic.json.flag(payload, "stream", false)
+    let routes: Vec<zoaholic.routing.Route> = []
+    let purpose: Purpose = if path == "/v1/channels/test" { .TestChannel } else { .InspectChannel }
+    if purpose == .TestChannel {
+        let target = zoaholic.routing.Request {
+            model: model.clone(), stream: upstream_stream, estimate: zoaholic.routing.estimate_tokens(payload),
+            timeouts: app.options.timeouts,
+            allow_delegation: false,
+        }
+        if probe.virtual_route {
+            let plan = zoaholic.routing.plan(mut app.state, app.config, access, target, now, app.oauth)
+            if plan.status != 200 { out.problem(plan.status, plan.error); return .None }
+            routes = plan.routes
+        } else if zoaholic.routing.preview(probe.provider, target, now, app.oauth, app.config) is .Some(route) {
+            routes.push(route)
+        } else {
+            out.problem(400, "Invalid or unsupported test channel")
+            return .None
+        }
+    }
+    // The proxy would resolve the target outside our socket filters.
+    // Never silently bypass it when the network policy forbids the probe.
+    if !app.options.allow_private && !probe.virtual_route &&
+       (!probe.proxy.is_empty() || (!routes.is_empty() && !routes[0].proxy.is_empty())) {
+        out.problem(403, "Channel probes through a proxy require ALLOW_PRIVATE_UPSTREAMS=1")
+        return .None
+    }
+    .Some(Job { purpose, path: path.clone(), dialect: "chat", model, payload, access, routes,
+                probe, tier_info, epoch: app.epoch, started: now })
+}
+
+priv fn valid_payload(body: str, dialect: str) -> bool {
+    if !body.starts_with("{") || !zoaholic.json.valid(body) { return false }
+    let stream = zoaholic.json.get(body, "stream")
+    if !stream.is_empty() && stream != "true" && stream != "false" && stream != "null" { return false }
+    if dialect == "chat" || dialect == "claude" {
+        let messages = zoaholic.json.items(zoaholic.json.get(body, "messages"))
+        if messages.is_empty() { return false }
+        for row in messages {
+            if zoaholic.json.text(row, "role").is_empty() { return false }
+        }
+    } else if dialect == "gemini" {
+        let raw = zoaholic.json.get(body, "contents")
+        if !raw.starts_with("{") && zoaholic.json.items(raw).is_empty() { return false }
+    } else if dialect == "responses" {
+        let input = zoaholic.json.get(body, "input")
+        if !input.starts_with("[") && !input.starts_with("\"") && zoaholic.json.get(body, "prompt").is_empty() { return false }
+    }
+    true
+}
+
+priv fn generation_job(req: zoaholic.net.Request, move access: zoaholic.routing.Access, dialect: str,
+                       mut app: App, now: i64, mut out: zoaholic.net.Output) -> Option<Job> {
+    let multipart = std.text.ascii_lower_str(req.content_type).starts_with("multipart/form-data;")
+    let model = ""
+    let upload = Upload {}
+    let payload = ""
+    let stream = false
+    if multipart && (req.path == "/v1/audio/transcriptions" || req.path == "/v1/audio/translations" || req.path == "/v1/images/edits") {
+        let .Some(file) = split_upload(req.content_type, req.body.view_of()) else {
+            out.problem(400, "Expected exactly one model field and valid multipart data")
+            return .None
+        }
+        model = file.model.clone()
+        upload = file
+    } else {
+        payload = (req.body.to_str() ?? "").trim()
+        if !valid_payload(payload, dialect) {
+            out.problem(400, "Invalid request payload", dialect)
+            return .None
+        }
+        if dialect == "gemini" {
+            model = parse_model_path(req.path)
+            stream = req.path.ends_with(":streamGenerateContent")
+        } else {
+            model = zoaholic.json.text(payload, "model").trim()
+            stream = zoaholic.json.flag(payload, "stream", false)
+            if dialect == "passthrough" { stream = zoaholic.routing.passthrough_stream(req.path, stream) }
+        }
+    }
+    if model.is_empty() || model.len() > 1024 || !zoaholic.net.safe_line(model) {
+        out.problem(400, "A model name is required", dialect)
+        return .None
+    }
+    let estimate = zoaholic.routing.estimate_tokens(payload)
+    let target = zoaholic.routing.Request {
+        model: model.clone(), dialect: dialect.clone(), path: req.path.clone(), stream, estimate,
+        timeouts: app.options.timeouts,
+    }
+    let plan = zoaholic.routing.plan(mut app.state, app.config, access, target, now, app.oauth)
+    if plan.status != 200 {
+        out.problem(plan.status, plan.error, dialect)
+        return .None
+    }
+    // Stored context belongs to a Responses upstream. Sending only the
+    // newest input to another dialect would silently change a conversation.
+    if dialect == "responses" && zoaholic.dialect.needs_response_context(payload) {
+        let compatible: Vec<zoaholic.routing.Route> = []
+        for route in plan.routes {
+            if route.dialect == "responses" { compatible.push(route.clone()) }
+        }
+        if compatible.is_empty() {
+            out.problem(400, "previous_response_id and conversation require a Responses upstream", dialect)
+            return .None
+        }
+        plan.routes = move compatible
+    }
+    .Some(Job {
+        purpose: .Gateway, path: req.path.clone(), dialect: dialect.clone(), model,
+        access: zoaholic.routing.billing_access(plan, move access),
+        routes: plan.routes, epoch: app.epoch, started: now, payload, upload, stream, beta: req.beta.clone()
+    })
+}

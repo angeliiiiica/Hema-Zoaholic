@@ -31,6 +31,7 @@ const themes = [
 
 type VersionProps = {
   versionLabel: string;
+  managedUpdates?: boolean;
   checkingUpdate: boolean;
   onCheckUpdate: () => void;
   updateReturnFocus?: Ref<HTMLButtonElement>;
@@ -73,7 +74,7 @@ function ThemeControl({ compact }: { compact: boolean }) {
   );
 }
 
-function NavFooter({ compact, versionLabel, checkingUpdate, hasUpdate, onCheckUpdate, updateReturnFocus }: VersionProps & { compact: boolean }) {
+function NavFooter({ compact, versionLabel, managedUpdates, checkingUpdate, hasUpdate, onCheckUpdate, updateReturnFocus }: VersionProps & { compact: boolean }) {
   const logout = useAuthStore(state => state.logout);
   const versionHint = `${versionLabel} · ${hasUpdate ? '有新版本可用' : '检查更新'}`;
   return (
@@ -84,7 +85,11 @@ function NavFooter({ compact, versionLabel, checkingUpdate, hasUpdate, onCheckUp
           <Github />{!compact && 'GitHub'}
         </a>
       </Hint>
-      {versionLabel && (
+      {versionLabel && (managedUpdates ? (
+        <Hint text={`${versionLabel} · 请在部署环境中升级`}>
+          <span className="zn-action zn-version"><GitBranch />{!compact && <span className="truncate">{versionLabel}</span>}</span>
+        </Hint>
+      ) : (
         <Hint text={versionHint}>
           <button ref={updateReturnFocus} className="zn-action zn-version" aria-label={versionHint} disabled={checkingUpdate} onClick={onCheckUpdate}>
             {checkingUpdate ? <Loader2 className="animate-spin" /> : <GitBranch />}
@@ -92,7 +97,7 @@ function NavFooter({ compact, versionLabel, checkingUpdate, hasUpdate, onCheckUp
             {hasUpdate && <span className="zn-update" />}
           </button>
         </Hint>
-      )}
+      ))}
       <Hint text={compact ? '退出登录' : undefined}>
         <button className="zn-action zn-logout" aria-label="退出登录" onClick={logout}>
           <LogOut />{!compact && '退出登录'}

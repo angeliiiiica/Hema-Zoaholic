@@ -1,0 +1,151 @@
+namespace zoaholic.routing
+
+test "provider adapters normalize endpoints, keep credentials out of URLs, and preserve passthrough paths" {
+    let channel = r#"{"provider":"local","engine":"openai","model":[{"origin":"alias"}],"api":["!off",{"upstream":"label"}],"base_url":"https://example.invalid/v1/chat/completions/"}"#
+    let chat = preview(channel, Request { model: "alias", dialect: "claude", path: "/v1/messages", stream: true })
+    assert chat is .Some(a) && a.url == "https://example.invalid/v1/chat/completions" &&
+        a.model == "origin" && a.dialect == "chat" && a.stream &&
+        zoaholic.json.text(a.headers, "Authorization") == "Bearer upstream"
+    assert preview(channel, Request { model: "alias", dialect: "passthrough", path: "/v1/embeddings" }) is .Some(embed) &&
+        embed.url == "https://example.invalid/v1/embeddings"
+    assert preview(channel, Request { model: "alias", dialect: "passthrough", path: "/v1/../bad" }).is_none()
+    let fixed = channel.replace("v1/chat/completions/", "custom#")
+    assert preview(fixed, Request { model: "alias" }) is .Some(b) && b.url == "https://example.invalid/custom"
+    let claude = channel.replace("openai", "claude")
+    assert preview(claude, Request { model: "alias" }) is .Some(c) &&
+        c.url == "https://example.invalid/v1/messages" && c.dialect == "claude" &&
+        zoaholic.json.text(c.headers, "x-api-key") == "upstream"
+    let gemini = channel.replace("openai", "gemini")
+    assert preview(gemini, Request { model: "alias", stream: true }) is .Some(g) &&
+        g.url == "https://example.invalid/v1/models/origin:streamGenerateContent?alt=sse" &&
+        zoaholic.json.text(g.headers, "x-goog-api-key") == "upstream"
+    assert preview(gemini, Request { model: "unsafe/../x?key=value" }) is .Some(encoded) &&
+        !encoded.url.contains("?key=") && !encoded.url.contains("/../")
+    let azure = r#"{"provider":"cloud","engine":"azure","api":["unit:upstream"],"preferences":{"api_version":"preview"}}"#
+    assert preview(azure, Request { model: "m" }) is .Some(az) &&
+        az.url == "https://unit.openai.azure.com/openai/v1/responses?api-version=preview" &&
+        zoaholic.json.text(az.headers, "api-key") == "upstream"
+}
+
+test "header overrides deduplicate case-insensitively and cannot inject framing or line breaks" {
+    let raw = r#"{"provider":"p","api":["up"],"preferences":{"headers":{"content-type":"application/json; charset=utf-8","X-Tag":["a","b"],"AUTHORIZATION":"null","Host":"forbidden","Content-Length":"42","X-Bad":"a\r\nb","Bad:Name":"a"}}}"#
+    let found = preview(raw, Request { model: "m" })
+    assert found is .Some(r) && zoaholic.json.fields(r.headers).len() == 2 &&
+        zoaholic.json.text(r.headers, "Content-Type") == "application/json; charset=utf-8" &&
+        zoaholic.json.text(r.headers, "X-Tag") == "a,b"
+}
+
+test "channel timeout defaults override global model matches and preserve explicit zero" {
+    let global = r#"{"model_timeout":{"small":7,"default":10},"keepalive_interval":4,"stream_header_timeout":8}"#
+    let raw = r#"{"provider":"p","preferences":{"model_timeout":{"default":5},"header_timeout":0,"keepalive_interval":8}}"#
+    let ch = build_channel(raw, "p", "p")
+    assert make_route(ch, "", global, Request { model: "small", stream: true }, "large") is .Some(a) &&
+        a.timeout_ms == 5000 && a.header_ms == 0 && a.keepalive_ms == 0
+    let fallback = build_channel("{}", "p", "p")
+    assert make_route(fallback, "", global, Request { model: "Small", stream: true }, "large") is .Some(b) &&
+        b.timeout_ms == 7000 && b.header_ms == 7000 && b.keepalive_ms == 4000
+}
+
+test "runtime timeout defaults apply to unmatched models without overriding configured values" {
+    let opts = Timeouts { model_timeout: 91, stream_header_timeout: 12, keepalive_interval: 3 }
+    let req = Request { model: "alias", timeouts: opts, stream: true }
+    let ch = build_channel("{}", "p", "p")
+    assert make_route(ch, "", "{}", req, "origin") is .Some(a) &&
+        a.timeout_ms == 91_000 && a.header_ms == 12_000 && a.keepalive_ms == 3000
+    let global = r#"{"model_timeout":{"origin":10},"header_timeout":6,"keepalive_interval":0}"#
+    assert make_route(ch, "", global, req, "origin") is .Some(b) &&
+        b.timeout_ms == 10_000 && b.header_ms == 6000 && b.keepalive_ms == 0
+    let local = build_channel(r#"{"preferences":{"header_timeout":{"a":1.2,"alias":1.5}}}"#, "p", "p")
+    assert make_route(local, "", global, req, "origin") is .Some(c) &&
+        c.timeout_ms == 10_000 && c.header_ms == 1500 && c.keepalive_ms == 0
+}
+
+test "provider settings deep merge arrays, filter selected fields and keep target pinned" {
+    let channel = r#"{"provider":"p","model":[{"orig":"public"}],"preferences":{"system_prompt":"context","enabled_plugins":["force_stream","post_body_parameter_filter:mode=deny,deny=meta.x\nhidden"],"post_body_parameter_overrides":{"all":{"meta":{"y":null,"z":2},"+tags":["two"]},"public":{"temperature":0.5},"orig":{"model":"other","stream":false}}}}"#
+    let ch = build_channel(channel, "p", "p")
+    let route = make_route(ch, "", "{}", Request { model: "public" }, "orig") ?? Route {}
+    let body = r#"{"messages":[{"role":"system","content":"system"}],"meta":{"x":1,"y":1},"tags":["one"],"hidden":true,"thinking":1}"#
+    let out = apply_overrides(route, body)
+    assert zoaholic.json.valid(out)
+    assert zoaholic.json.text(out, "model") == "orig" && zoaholic.json.flag(out, "stream", false)
+    assert zoaholic.json.get(out, "meta") == r#"{"z":2}"#
+    assert zoaholic.json.get(out, "tags") == r#"["one","two"]"#
+    assert zoaholic.json.get(out, "temperature") == "0.5"
+    assert zoaholic.json.get(out, "hidden").is_empty() && zoaholic.json.get(out, "thinking").is_empty()
+    assert out.contains(r#"context\n\nsystem"#)
+    let disabled = r#"{"disabled_plugins":["force_stream","post_body_parameter_filter"]}"#
+    let other = make_route(ch, "", disabled, Request { model: "public" }, "orig") ?? Route {}
+    assert !other.stream && apply_overrides(other, body).contains("hidden")
+}
+
+test "BYOK discovery checks every ancestor before sending the credential and filters the returned catalog" {
+    let config = r#"{"api_keys":[{"id":"top","api":"parent","model":["allowed/*"],"preferences":{"excluded_models":["allowed/private*"]}},{"id":"leaf","api":"bring-*","parent_id":"top","model":["all"],"preferences":{"excluded_models":[]}}],"providers":[{"provider":"allowed","api":["*"],"model":["*"],"base_url":"https://allowed.invalid/v1"},{"provider":"denied","api":["*"],"model":["*"],"base_url":"https://denied.invalid/v1"}]}"#
+    let key = authenticate(config, "bring-fixture", "")
+    let allowed = discovery(config, key)
+    assert allowed.len() == 1 && allowed[0].url == "https://allowed.invalid/v1/models"
+    assert zoaholic.json.text(allowed[0].headers, "Authorization") == "Bearer fixture"
+    let replies: Vec<str> = [r#"{"data":[{"id":"visible"},{"id":"private-a"},{"id":"visible"}]}"#]
+    let listed = models_with_discovery(config, key, "chat", replies)
+    assert !listed.contains("private-a") && listed.contains("visible")
+    assert zoaholic.json.items(zoaholic.json.get(listed, "data")).len() == 1
+    let blocked = config.replace("private*", "*")
+    assert discovery(blocked, authenticate(blocked, "bring-fixture", "")).is_empty()
+}
+
+test "price prefix precedence, cache hit bounds, and text-only input estimates" {
+    let config = r#"{"providers":[{"provider":"p","model_prefix":"v/","preferences":{"model_price":{"alpha":"3,4,1","default":"4,5"}}}],"preferences":{"model_price":{"alpha-small":"2,4","beta":"8,6","default":"9,12"}}}"#
+    let response = resolve_prices(config, r#"{"models":[{"provider":"p","model":"v/alpha-small"},{"provider":"p","model":"v/beta"},"other"]}"#)
+    let prices = zoaholic.json.get(response, "prices")
+    assert zoaholic.json.number(zoaholic.json.get(prices, "v/alpha-small"), "prompt", -1.0) == 3.0
+    assert zoaholic.json.number(zoaholic.json.get(prices, "v/beta"), "prompt", -1.0) == 8.0
+    assert zoaholic.json.number(zoaholic.json.get(prices, "other"), "completion", -1.0) == 12.0
+    let ch = inventory(config).channels[0]
+    let route = make_route(ch, "", "{}", Request { model: "v/alpha-small" }, "a") ?? Route {}
+    assert route_cost(route, "v/alpha-small", 1_000_000, 1_000_000, 2_000_000, 0) == 5.0
+    assert estimate_tokens(r#"{"messages":[{"content":[{"text":"abcdefgh"},{"image_url":"data:image..."}]}]}"#) == 2
+}
+
+test "native subpaths keep authentication, mapped models and endpoint boundaries" {
+    let channel = r#"{"provider":"custom","engine":"claude","model":[{"real":"alias"}],"api":["up"],"base_url":"https://example.invalid/v1/messages?pin=yes","preferences":{"post_body_parameter_overrides":{"all":{"max_tokens":999,"top_k":4,"metadata":{"x":1}}}}}"#
+    let count = Request { model: "alias", path: "/v1/messages/count_tokens", dialect: "passthrough", stream: true }
+    let route = preview(channel, count) ?? Route {}
+    assert route.url == "https://example.invalid/v1/messages/count_tokens?pin=yes" && !route.stream
+    assert zoaholic.json.text(route.headers, "x-api-key") == "up"
+    let body = r#"{"model":"alias","stream":true,"tools":[{}],"messages":[]}"#
+    let wrapped = apply_overrides(route, body)
+    assert wrapped.contains("max_tokens")
+    let counted = finalize_body(route, wrapped)
+    assert zoaholic.json.fields(counted).len() == 3 && zoaholic.json.text(counted, "model") == "real" &&
+        zoaholic.json.get(counted, "tools") == "[{}]" && zoaholic.json.get(counted, "messages") == "[]"
+    let nested = Request { model: "alias", path: "/v1/messages/batches/batch-1/results", dialect: "passthrough", stream: true }
+    assert preview(channel, nested) is .Some(n) &&
+        n.url == "https://example.invalid/v1/messages/batches/batch-1/results?pin=yes" && n.stream
+    let custom = channel.replace("v1/messages?pin=yes", "gateway?pin=yes#")
+    assert preview(custom, nested) is .Some(a) &&
+        a.url == "https://example.invalid/gateway/batches/batch-1/results?pin=yes"
+    let responses = channel.replace("claude", "openai-responses")
+    let inputs = Request { model: "alias", path: "/v1/responses/input_tokens", dialect: "passthrough", stream: true }
+    assert preview(responses, inputs) is .Some(b) &&
+        b.url == "https://example.invalid/v1/responses/input_tokens?pin=yes" && !b.stream &&
+        !finalize_body(b, body).contains("stream")
+    assert preview(responses, count).is_none() && preview(channel, inputs).is_none()
+    let plain = channel.replace("claude", "openai")
+    assert preview(plain, inputs).is_none()
+    assert preview(plain, Request { model: "alias", path: "/v1/responses/compact", dialect: "passthrough" }).is_some()
+    for path in ["/v1/responses/", "/v1/messages/.", "/v1/messages//bad", "/v1/messages/../x",
+                 "/v1/messages/bad?", "/v1/messages/bad#x", "/v1/messages/a%2fb", "/v1/messages/a\\b", "/v1/not-a-route"] {
+        assert !passthrough_path(path)
+        assert preview(custom, Request { model: "alias", path: path.clone(), dialect: "passthrough" }).is_none()
+    }
+}
+
+test "invalid client model names are rejected before spending quota or constructing an upstream path" {
+    let config = r#"{"api_keys":[{"api":"a","preferences":{"rate_limit":"1/s"}}],"providers":[{"provider":"p","model":["*"]}]}"#
+    let state = new_state()
+    let access = authenticate(config, "a", "")
+    for invalid in ["../secret", "bad\\name", "name?query", "name#fragment", "bad\nname", "%2E%2e", "bad%5Cname", "a%2fb"] {
+        let req = Request { model: invalid.clone(), dialect: "gemini" }
+        assert plan(mut state, config, access, req, 10).status == 400
+    }
+    assert plan(mut state, config, access, Request { model: "vendor/name" }, 10).status == 200
+}

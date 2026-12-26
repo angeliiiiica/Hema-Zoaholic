@@ -1,0 +1,6 @@
+**
+!tests/
+!tests/*.mjs
+!tests/run-http.sh
+!tests/support/
+!tests/support/*.mjs

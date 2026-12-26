@@ -1,0 +1,182 @@
+namespace zoaholic.store
+
+@derive(std.Json)
+priv struct Statement {
+    sql: str
+    params: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct Batch { batch: Vec<Statement> }
+
+priv fn statement(sql: str) -> Statement { Statement { sql: sql.clone() } }
+
+priv fn d1_request(db: Database, move statements: Vec<Statement>) -> Vec<str> needs { SQLite } fails { Failure } {
+    let count = statements.len()
+    let payload = std.json.encode(Batch { batch: statements })
+    let n = SQLite.post(db.handle, payload)
+    if n <= 0 { fail Failure {} }
+    let bytes = Vec.filled<u8>(n.to_u64(), 0)
+    if SQLite.response(db.handle, mut bytes) != 1 { fail Failure {} }
+    let raw = std.text.from_utf8(bytes) catch { std.Malformed { .. } => fail Failure {} }
+    if !zoaholic.json.valid(raw) || !zoaholic.json.flag(raw, "success", false) { fail Failure {} }
+    let results = zoaholic.json.items(zoaholic.json.get(raw, "result"))
+    if results.len() != count { fail Failure {} }
+    let rows: Vec<str> = []
+    for result in results {
+        if !zoaholic.json.flag(result, "success", false) { fail Failure {} }
+        let items = zoaholic.json.get(result, "results")
+        if !items.starts_with("[") { fail Failure {} }
+        rows.push(items)
+    }
+    rows
+}
+
+priv fn d1_identifier(text: str) -> bool {
+    if text.is_empty() || text.len() > 128 { return false }
+    for i in 0..text.len() {
+        let ch = text.byte(i)
+        if !std.text.is_ascii_alnum(ch) && ch != '-' && ch != '_' { return false }
+    }
+    true
+}
+
+priv fn d1_env(key: str, fallback: str) -> str needs { std.sys.Env } {
+    let value = (std.sys.Env.var(key) ?? "").trim()
+    if value.is_empty() { fallback.clone() } else { value }
+}
+
+pub fn open_d1() -> Database needs { SQLite, std.sys.Env } fails { Failure } {
+    let account = d1_env("D1_ACCOUNT_ID", d1_env("CF_ACCOUNT_ID", d1_env("CLOUDFLARE_ACCOUNT_ID", "")))
+    let id = d1_env("D1_DATABASE_ID", d1_env("CF_D1_DATABASE_ID", ""))
+    let token = d1_env("D1_API_TOKEN", d1_env("CF_API_TOKEN", d1_env("CLOUDFLARE_API_TOKEN", "")))
+    let base = d1_env("D1_API_BASE_URL", "https://api.cloudflare.com/client/v4")
+    let timeout = std.num.parse_i64(d1_env("D1_TIMEOUT_SECONDS", "30")) ?? 0
+    if !d1_identifier(account) || !d1_identifier(id) || token.is_empty() ||
+       !zoaholic.net.safe_line(token) || !zoaholic.net.safe_line(base) { fail Failure {} }
+    if !base.starts_with("https://") {
+        // Plain HTTP is allowed only for a local emulator listening on an
+        // explicit port. No URL authority, trailing path or redirects.
+        let port = base.strip_prefix("http://127.0.0.1:") ?? ""
+        let number = std.num.parse_u64(port) ?? 0
+        if number < 1 || number > 65535 || "$number" != port { fail Failure {} }
+    }
+    let url = "$base/accounts/$account/d1/database/$id/query"
+    let handle = SQLite.cloud(url, "Authorization: Bearer $token", timeout)
+    if handle == 0 { fail Failure {} }
+    let db = Database { handle, driver: .Cloud }
+    errdefer db.close()
+    let _ = d1_request(db, [
+        statement("CREATE TABLE IF NOT EXISTS zh_state (name TEXT PRIMARY KEY,value TEXT NOT NULL)"),
+        statement("CREATE TABLE IF NOT EXISTS zh_requests (id INTEGER PRIMARY KEY,value TEXT NOT NULL)"),
+        statement("CREATE TABLE IF NOT EXISTS zh_revision (id INTEGER PRIMARY KEY,rev INTEGER NOT NULL CHECK(rev>=0))"),
+        statement("INSERT OR IGNORE INTO zh_revision(id,rev) VALUES (1,0)")
+    ])?
+    move db
+}
+
+priv fn load_cloud(db: Database) -> Snapshot needs { SQLite } fails { Failure } {
+    let tables = d1_request(db, [
+        statement("SELECT rev FROM zh_revision WHERE id=1"),
+        statement("SELECT name,value FROM zh_state WHERE name IN ('config','identity','routing','oauth')")
+    ])?
+    let rev = zoaholic.json.integer(zoaholic.json.items(tables[0]).get(0) ?? "", "rev", -1)
+    if rev < 0 { fail Failure {} }
+    db.revision.store(rev, .Relaxed)
+    let data = Snapshot {}
+    for row in zoaholic.json.items(tables[1]) {
+        let raw = zoaholic.json.text(row, "value")
+        match zoaholic.json.text(row, "name") {
+            "identity" => data.identity = raw.clone(),
+            "config" => data.config = raw.clone(),
+            "routing" => data.routing = raw.clone(),
+            "oauth" => data.oauth = raw.clone(),
+            _ => fail Failure {},
+        }
+    }
+    data
+}
+
+priv fn cloud_select(db: Database, sql: str) -> Vec<str> needs { SQLite } fails { Failure } {
+    let data = d1_request(db, [statement(sql)])?
+    let rows: Vec<str> = []
+    for item in zoaholic.json.items(data[0]) { rows.push(zoaholic.json.text(item, "value")) }
+    rows
+}
+
+/// Each batch begins with an optimistic revision check. A stale writer
+/// violates the CHECK constraint, so D1 rolls back the entire batch.
+priv fn cloud_changes(db: Database) -> Vec<Statement> {
+    let expected = db.revision.load(.Relaxed)
+    [Statement {
+        sql: "UPDATE zh_revision SET rev=CASE WHEN rev=CAST(? AS INTEGER) THEN rev+1 ELSE -1 END WHERE id=1",
+        params: ["$expected"]
+    }]
+}
+
+priv fn cloud_commit(db: Database, move batch: Vec<Statement>) needs { SQLite } fails { Failure } {
+    let before = db.revision.load(.Relaxed)
+    if before < 0 || before == std.i64.MAX { fail Failure {} }
+    let _ = d1_request(db, move batch)?
+    db.revision.store(before + 1, .Relaxed)
+}
+
+priv fn put_cloud(mut batch: Vec<Statement>, key: str, value: str) fails { Failure } {
+    if value.is_empty() { return }
+    if value.len() > 1990000 { fail Failure {} }
+    batch.push(Statement { sql: "REPLACE INTO zh_state(name,value) VALUES (?,?)", params: [key.clone(), value.clone()] })
+}
+
+priv fn save_cloud(db: Database, data: Changes) needs { SQLite } fails { Failure } {
+    let batch = cloud_changes(db)
+    if !data.config.is_empty() {
+        batch.push(Statement {
+            sql: "REPLACE INTO zh_state(name,value) SELECT 'previous',value FROM zh_state WHERE name='config' AND value<>?",
+            params: [data.config.clone()]
+        })
+        put_cloud(mut batch, "config", data.config)?
+    }
+    put_cloud(mut batch, "identity", data.identity)?
+    put_cloud(mut batch, "routing", data.routing)?
+    put_cloud(mut batch, "oauth", data.oauth)?
+    if !data.logs.is_empty() {
+        if !data.logs.starts_with("[") || !zoaholic.json.valid(data.logs) { fail Failure {} }
+        batch.push(statement("DELETE FROM zh_requests"))
+        let part: Vec<str> = []
+        let size: u64 = 0
+        for row in zoaholic.json.items(data.logs) {
+            if row.len() > 131072 || zoaholic.json.integer(row, "id", -1) < 1 { fail Failure {} }
+            if size + row.len() > 1500000 {
+                batch.push(history_statement(part))
+                part.clear()
+                size = 0
+            }
+            part.push(row.clone())
+            size += row.len() + 1
+        }
+        if !part.is_empty() { batch.push(history_statement(part)) }
+    }
+    cloud_commit(db, move batch)?
+}
+
+priv fn history_statement(part: Vec<str>) -> Statement {
+    Statement {
+        sql: "INSERT INTO zh_requests(id,value) SELECT json_extract(value,'$.id'),value FROM json_each(?)",
+        params: [zoaholic.json.array(part)]
+    }
+}
+
+priv fn record_cloud(db: Database, row: str, routing: str, retain: u64) needs { SQLite } fails { Failure } {
+    let batch = cloud_changes(db)
+    if retain > 0 {
+        let id = zoaholic.json.integer(row, "id", -1)
+        if id < 1 || row.len() > 131072 { fail Failure {} }
+        batch.push(Statement { sql: "INSERT INTO zh_requests(id,value) VALUES (?, ?)", params: ["$id", row.clone()] })
+        batch.push(Statement {
+            sql: "DELETE FROM zh_requests WHERE id <= (SELECT id FROM zh_requests ORDER BY id DESC LIMIT 1 OFFSET ?)",
+            params: ["$retain"]
+        })
+    }
+    put_cloud(mut batch, "routing", routing)?
+    cloud_commit(db, move batch)?
+}

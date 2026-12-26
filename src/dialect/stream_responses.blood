@@ -1,0 +1,133 @@
+namespace zoaholic.dialect
+
+priv fn responses_event(mut s: Stream, kind: str, key: str, move body: std.json.Value) {
+    let fields: Vec<(str, std.json.Value)> = [
+        ("type", string(kind)), ("sequence_number", index_num(s.sequence)),
+        (key.clone(), body),
+    ]
+    s.sequence += 1
+    if key != "response" {
+        fields.push(("output_index", index_num(s.block_number)))
+        if key != "item" {
+            let id = if s.item_id.is_empty() { output_id(s.id, s.block_number, s.active_kind) } else { s.item_id.clone() }
+            fields.push(("item_id", .Str(id)))
+            if s.active_kind == "thinking" { fields.push(("summary_index", index_num(s.part_number))) }
+            else if s.active_kind != "call" { fields.push(("content_index", index_num(s.part_number))) }
+        }
+    }
+    s.wire.push(sse(kind, obj(move fields)))
+}
+
+priv fn start_responses(mut s: Stream) {
+    if s.opened { return }
+    s.opened = true
+    let response = responses_reply(s.id, s.created, s.model, "in_progress", "", [], Usage {})
+    responses_event(mut s, "response.created", "response", response.clone())
+    responses_event(mut s, "response.in_progress", "response", response)
+}
+
+priv fn responses_part(mut s: Stream, done: bool) {
+    let suffix = if done { "done" } else { "added" }
+    if s.active_kind == "thinking" {
+        let part = obj([("type", .Str("summary_text")), ("text", string(s.active_text))])
+        responses_event(mut s, "response.reasoning_summary_part.$suffix", "part", part)
+    } else if s.active_kind == "text" || s.active_kind == "refusal" {
+        let part = responses_text(s.active_text, "assistant", s.active_kind == "refusal")
+        responses_event(mut s, "response.content_part.$suffix", "part", part)
+    }
+}
+
+priv fn responses_delta_name(kind: str) -> str {
+    if kind == "thinking" { return "response.reasoning_summary_text" }
+    if kind == "refusal" { return "response.refusal" }
+    if kind == "call" { return "response.function_call_arguments" }
+    "response.output_text"
+}
+
+priv fn close_responses_item(mut s: Stream) {
+    if s.active_kind.is_empty() { return }
+    let name = responses_delta_name(s.active_kind)
+    let key = if s.active_kind == "refusal" { "refusal" } else { "text" }
+    let text = string(s.active_text)
+    responses_event(mut s, "${name}.done", key, text)
+    responses_part(mut s, true)
+    let id = output_id(s.id, s.block_number, s.active_kind)
+    let b = Block { kind: std.mem.take(mut s.active_kind), text: std.mem.take(mut s.active_text) }
+    let finished = responses_item(b, "assistant", id, "completed")
+    responses_event(mut s, "response.output_item.done", "item", finished.clone())
+    s.output.push(finished)
+    s.block_number += 1
+}
+
+priv fn start_responses_call(mut s: Stream, b: Block) {
+    start_responses(mut s)
+    close_responses_item(mut s)
+    s.active_kind = "call"
+    let id = output_id(s.id, s.block_number, b.kind)
+    let start = Block { kind: "call", id: b.id.clone(), name: b.name.clone(), signature: b.signature.clone() }
+    let item = responses_item(start, "assistant", id, "in_progress")
+    responses_event(mut s, "response.output_item.added", "item", item)
+}
+
+priv fn close_responses_call(mut s: Stream, b: Block) {
+    responses_event(mut s, "response.function_call_arguments.done", "arguments", string(b.text))
+    let id = output_id(s.id, s.block_number, "call")
+    let item = responses_item(b, "assistant", id, "completed")
+    responses_event(mut s, "response.output_item.done", "item", item.clone())
+    s.output.push(item)
+    s.block_number += 1
+    s.active_kind = ""
+}
+
+priv fn emit_responses_block(mut s: Stream, b: Block) {
+    start_responses(mut s)
+    if b.kind == "call" {
+        start_responses_call(mut s, b)
+        responses_event(mut s, "response.function_call_arguments.delta", "delta", string(b.text))
+        close_responses_call(mut s, b)
+        return
+    }
+    if s.active_kind != b.kind {
+        close_responses_item(mut s)
+        s.active_kind = b.kind.clone()
+        let id = output_id(s.id, s.block_number, b.kind)
+        let start = Block { kind: b.kind.clone(), id: b.id.clone(), name: b.name.clone(), signature: b.signature.clone() }
+        let item = responses_item(start, "assistant", id, "in_progress")
+        responses_event(mut s, "response.output_item.added", "item", item)
+        responses_part(mut s, false)
+    }
+    if b.kind == "text" || b.kind == "thinking" || b.kind == "refusal" {
+        s.active_text.push(b.text)
+        let name = responses_delta_name(b.kind)
+        responses_event(mut s, "${name}.delta", "delta", string(b.text))
+    } else {
+        let id = output_id(s.id, s.block_number, b.kind)
+        let item = responses_item(b, "assistant", id, "completed")
+        responses_event(mut s, "response.output_item.done", "item", item.clone())
+        s.output.push(item)
+        s.block_number += 1
+        s.active_kind = ""
+    }
+}
+
+priv fn finish_responses(mut s: Stream) {
+    start_responses(mut s)
+    let calls = std.mem.take(mut s.rows[0].calls)
+    for i in 0..calls.len() {
+        if s.live_tool && i == 0 {
+            if !s.rows[0].argument_deltas.contains(calls[i].index) {
+                responses_event(mut s, "response.function_call_arguments.delta", "delta", .Str("{}"))
+            }
+            close_responses_call(mut s, calls[i])
+            s.live_tool = false
+        } else { emit_responses_block(mut s, calls[i]) }
+    }
+    let tail = std.mem.take(mut s.trailing)
+    for b in tail { emit_responses_block(mut s, b) }
+    close_responses_item(mut s)
+    let reason = s.rows[0].reason
+    let status = render_reason(reason, "responses")
+    let output = std.mem.take(mut s.output)
+    let response = responses_reply(s.id, s.created, s.model, status, reason, move output, s.usage)
+    responses_event(mut s, "response.$status", "response", response)
+}

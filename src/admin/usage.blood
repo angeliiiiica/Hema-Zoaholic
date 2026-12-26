@@ -1,0 +1,171 @@
+namespace zoaholic.admin
+
+/// A non-admin caller can only see direct usage under its own stable ID.
+/// Never echo a client-supplied credential in the query summary.
+priv fn token_usage(query: str, config: str, now: i64, logs: str, own_id: str) -> Reply {
+    let range = date_range(query, now, 720) ?? return problem(400, "Invalid time range")
+    let data = history(logs, config, now)
+    if !data.valid { return problem(503, "Invalid request history") }
+    let id = own_id.clone()
+    let param_key = param(query, "api_key_param")
+    let credits: Option<f64> = .None
+    let filter = if own_id.is_empty() { "all" } else { "self" }
+    for row in zoaholic.json.items(zoaholic.json.get(config, "api_keys")) {
+        let key = zoaholic.json.text(row, "id")
+        if !own_id.is_empty() && key != own_id { continue }
+        if own_id.is_empty() && (param_key.is_empty() || zoaholic.json.text(row, "api") != param_key) { continue }
+        id = move key
+        let prefs = zoaholic.json.get(row, "preferences")
+        credits = numeric(zoaholic.json.get(prefs, "credits"))
+        if own_id.is_empty() { filter = masked(param_key) }
+        break
+    }
+    if !param_key.is_empty() && id.is_empty() { return problem(404, "API key not found") }
+    let model = param(query, "model")
+    let groups = Groups {}
+    let cost = 0.0
+    for row in data.rows {
+        if row.time < range.start || row.time > range.end { continue }
+        if !id.is_empty() && row.key != id { continue }
+        if !model.is_empty() && model != row.model { continue }
+        collect(mut groups, row.key, row.model, row)
+        cost += row.cost
+    }
+    let rows: Vec<str> = []
+    for group in ranked(groups) {
+        let prefix = if data.meta.get_view(group.name) is .Some(m) { m.prefix.clone() } else { "***" }
+        let item = zoaholic.json.set(usage_fields(group.totals), "model", zoaholic.json.quote(group.detail))
+        rows.push(zoaholic.json.set(item, "api_key_prefix", zoaholic.json.quote(prefix)))
+    }
+    let details = window_fields(range)
+    details = zoaholic.json.set(details, "api_key_filter", zoaholic.json.quote(filter))
+    details = zoaholic.json.set(details, "model_filter", zoaholic.json.quote(fallback(model, "all")))
+    details = zoaholic.json.set(details, "total_cost", zoaholic.json.quote("$$${rounded(cost, 1e8)}"))
+    if credits is .Some(amount) {
+        details = zoaholic.json.set(details, "credits", zoaholic.json.quote("$$${rounded(amount, 1e8)}"))
+        details = zoaholic.json.set(details, "balance", zoaholic.json.quote("$$${rounded(amount - cost, 1e8)}"))
+    }
+    ok("{\"usage\":${zoaholic.json.array(rows)},\"query_details\":$details}")
+}
+
+priv fn usage_analysis(query: str, config: str, data: History, range: Window) -> Reply {
+    let scope = fallback(param(query, "key_scope"), "direct")
+    if scope != "direct" && scope != "branch" { return problem(422, "Invalid key scope") }
+    let selected = param(query, "api_key_id")
+    if !selected.is_empty() && !data.meta.contains(selected) { return problem(404, "API key not found") }
+    let providers = csv_list(query, "provider")
+    let models = csv_list(query, "model")
+    let groups = Groups {}
+    for row in data.rows {
+        if row.time < range.start || row.time > range.end { continue }
+        if !selected.is_empty() && selected != row.key && (scope != "branch" || !row.ancestors.contains(selected)) { continue }
+        if !selector_matches(row, providers, models) { continue }
+        collect(mut groups, row.provider, row.model, row)
+    }
+    let book = zoaholic.routing.price_book(config)
+    let rows: Vec<str> = []
+    for group in ranked(groups) {
+        let provider = zoaholic.json.quote(group.name)
+        let model = zoaholic.json.quote(group.detail)
+        let pair = "{\"provider\":$provider,\"model\":$model}"
+        let price = zoaholic.routing.prices(book, group.name, group.detail)
+        let cost = zoaholic.routing.bill(price, group.totals.prompt, group.totals.completion, group.totals.cached, group.totals.created)
+        let entry = zoaholic.json.merge(pair, usage_fields(group.totals))
+        rows.push(zoaholic.json.set(entry, "total_cost", rounded(cost, 1e8)))
+    }
+    let result = zoaholic.json.set(window_fields(range), "api_key_id", string_or_null(selected))
+    result = zoaholic.json.set(result, "key_scope", zoaholic.json.quote(scope))
+    for field in ["provider", "model"] {
+        result = zoaholic.json.set(result, "${field}_filter", zoaholic.json.quote(fallback(param(query, field), "all")))
+    }
+    ok(zoaholic.json.set(result, "data", zoaholic.json.array(rows)))
+}
+
+priv fn ranking(query: str, data: History, range: Window) -> Reply {
+    let providers = csv_list(query, "provider_name")
+    if providers.is_empty() { return problem(422, "provider_name is required") }
+    let groups = Groups {}
+    for row in data.rows {
+        if row.time < range.start || row.time > range.end { continue }
+        // Count failed attempts on earlier key slots without attributing
+        // tokens or charges from the final response to those keys.
+        let prior = if final_in_history(row) { row.hops.len() - 1 } else { row.hops.len() }
+        for i in 0..prior {
+            let hop = row.hops[i]
+            if hop.upstream_index < 0 || hop.upstream_index >= 1_000_000_000 || !provider_matches(hop.provider, providers) { continue }
+            attempt(mut groups, "${hop.provider} #${hop.upstream_index + 1}", "", hop.success)
+        }
+        if row.upstream_index < 0 || row.upstream_index >= 1_000_000_000 || !provider_matches(row.provider, providers) { continue }
+        let label = "${row.provider} #${row.upstream_index + 1}"
+        collect(mut groups, label, "", row)
+    }
+    let list = ranked(groups)
+    list.sort_by { a, b =>
+        let left = a.totals.success.to_f64() / a.totals.requests.to_f64()
+        let right = b.totals.success.to_f64() / b.totals.requests.to_f64()
+        if left > right { Ordering.Less } else if left < right { Ordering.Greater } else { Ordering.Equal }
+    }
+    let rows: Vec<str> = []
+    for group in list {
+        let totals = group.totals
+        let rate = ratio(totals.success.to_f64(), totals.requests.to_f64())
+        let base = "{\"api_key\":${zoaholic.json.quote(group.name)},\"success_count\":${totals.success},\"total_requests\":${totals.requests},\"success_rate\":$rate}"
+        rows.push(zoaholic.json.merge(base, usage_fields(totals)))
+    }
+    ok("{\"rankings\":${zoaholic.json.array(rows)},\"query_details\":${window_fields(range)}}")
+}
+
+priv fn trend_label(time: i64, step: i64) -> str {
+    let iso = iso_time(bucket_time(time, step, 0))
+    if step == 86400 { iso[0..10].clone() } else { iso[0..19].clone().replace("T", " ") }
+}
+
+priv fn by_time(groups: Groups) -> Vec<Group> {
+    let sorted = ranked(groups)
+    sorted.sort_by { a, b =>
+        if a.name < b.name { Ordering.Less } else if a.name > b.name { Ordering.Greater } else { Ordering.Equal }
+    }
+    sorted
+}
+
+priv fn model_trend(query: str, data: History, range: Window) -> Reply {
+    let providers = csv_list(query, "provider")
+    let models = csv_list(query, "model")
+    let groups = Groups {}
+    let totals = Groups {}
+    let names = Set.new<str>()
+    for row in data.rows {
+        if row.time < range.start || row.time > range.end || row.model.is_empty() { continue }
+        if !selector_matches(row, providers, models) { continue }
+        let hour = trend_label(row.time, range.step)
+        let name = if row.model == "hour" { "model:hour" } else { row.model.clone() }
+        let _ = names.insert(name.clone())
+        collect(mut groups, hour, name, row)
+        collect(mut totals, hour, "", row)
+    }
+    let charts: Vec<str> = []
+    let tokens_chart: Vec<str> = []
+    let breakdown: Vec<str> = []
+    let buckets = by_time(groups)
+    let pos: u64 = 0
+    for entry in by_time(totals) {
+        let time = zoaholic.json.quote(entry.name)
+        let sum = entry.totals
+        let counts: Vec<zoaholic.json.Field> = [zoaholic.json.Field { key: "hour", value: time.clone() }]
+        let tokens_by_model = counts.clone()
+        while pos < buckets.len() && buckets[pos].name == entry.name {
+            let model = buckets[pos].detail
+            let usage = buckets[pos].totals
+            counts.push(zoaholic.json.Field { key: model.clone(), value: "${usage.requests}" })
+            tokens_by_model.push(zoaholic.json.Field { key: model.clone(), value: "${usage.total}" })
+            pos += 1
+        }
+        charts.push(zoaholic.json.object(counts))
+        tokens_chart.push(zoaholic.json.object(tokens_by_model))
+        breakdown.push("{\"hour\":$time,\"prompt_tokens\":${sum.prompt},\"completion_tokens\":${sum.completion},\"cached_tokens\":${sum.cached}}")
+    }
+    let all_models = names.items_view().to_vec()
+    all_models.sort()
+    let payload = "{\"data\":${zoaholic.json.array(charts)},\"tokens_data\":${zoaholic.json.array(tokens_chart)},\"token_breakdown\":${zoaholic.json.array(breakdown)},\"models\":${std.json.encode(all_models)}}"
+    ok(zoaholic.json.merge(window_fields(range), payload))
+}

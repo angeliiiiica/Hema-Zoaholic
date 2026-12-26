@@ -1,0 +1,168 @@
+namespace zoaholic.routing
+
+priv fn event_header(mut headers: std.bytes.Bytes, name: str, value: str) {
+    headers.push_byte(name.len().to_u8())
+    headers.push_str(name)
+    headers.push_byte(7)
+    headers.push_u16_be(value.len().to_u16())
+    headers.push_str(value)
+}
+
+priv fn event_frame(payload: str, message_type: str) -> std.bytes.Bytes {
+    let headers = std.bytes.Bytes.new()
+    event_header(mut headers, ":message-type", message_type)
+    event_header(mut headers, ":event-type", "chunk")
+    event_header(mut headers, ":content-type", "application/json")
+    let envelope = zoaholic.json.set("{}", "bytes", zoaholic.json.quote(std.enc.base64_str(payload, .Standard)))
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_be((16 + headers.len() + envelope.len()).to_u32())
+    bytes.push_u32_be(headers.len().to_u32())
+    let intro = std.hash.crc32(bytes.view_of())
+    bytes.push_u32_be(intro)
+    bytes.push_bytes(headers.view_of())
+    bytes.push_str(envelope)
+    let checksum = std.hash.crc32(bytes.view_of())
+    bytes.push_u32_be(checksum)
+    bytes
+}
+
+test "AWS event stream reassembly handles every byte boundary, multiple messages and checksums" {
+    assert std.hash.crc32("123456789") == 0xcbf43926
+    let a = event_frame(r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"hello"}}"#, "event")
+    let b = event_frame(r#"{"type":"message_stop"}"#, "event")
+    let both = a.clone()
+    both.push_bytes(b.view_of())
+    let parser = new_bedrock()
+    let expected = both.clone()
+    assert bedrock_sse(mut parser, mut expected, true)
+    let text = expected.to_str() ?? ""
+    assert text.contains("event: content_block_delta\ndata: ") && text.contains("hello")
+    assert text.ends_with("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+    let by_byte = new_bedrock()
+    let out = std.bytes.Bytes.new()
+    for i in 0..both.len() {
+        let chunk = std.bytes.Bytes.new()
+        chunk.push_byte(both.view_of()[i])
+        assert bedrock_sse(mut by_byte, mut chunk, i + 1 == both.len())
+        out.push_bytes(chunk.view_of())
+    }
+    assert out.to_str()? == text
+    for at in [8u64, 16u64, a.len() - 1] {
+        let damaged = a.clone()
+        let cell = damaged.slice_mut(at, at + 1)
+        cell[0] = cell[0] ^ 1
+        let decoder = new_bedrock()
+        assert !bedrock_sse(mut decoder, mut damaged, true)
+    }
+    let incomplete = a.clone()
+    incomplete.truncate(a.len() - 1)
+    let final = new_bedrock()
+    assert !bedrock_sse(mut final, mut incomplete, true)
+    let error = event_frame(r#"{"type":"message_stop"}"#, "exception")
+    let failed = new_bedrock()
+    assert !bedrock_sse(mut failed, mut error, true)
+}
+
+test "Bedrock signs only the finalized body, routes the model in the URL and isolates signing secrets" {
+    let provider = r#"{"provider":"aws","engine":"aws","aws_region":"us-west-2","aws_access_key":"fixture-ak","aws_secret_key":"fixture-sk","aws_session_token":"session-test"}"#
+    let route = preview(provider, Request { model: "anthropic.model:0", stream: true }) ?? Route {}
+    assert route.url == "https://bedrock-runtime.us-west-2.amazonaws.com/model/anthropic.model%3A0/invoke-with-response-stream"
+    assert route.aws_region == "us-west-2" && route.aws_userpwd == "fixture-ak:fixture-sk"
+    assert route.dialect == "claude" && !route.headers.contains("fixture-")
+    assert zoaholic.json.text(route.headers, "X-Amz-Security-Token") == "session-test"
+    let body = r#"{"model":"m","stream":true,"_aws_signing":{},"messages":[{"role":"user","content":[{"type":"text","text":"hello","cache_control":{"type":"ephemeral"}}]}]}"#
+    let payload = finalize_body(route, body)
+    assert zoaholic.json.text(payload, "anthropic_version") == "bedrock-2023-05-31"
+    assert !payload.contains("cache_control") && !payload.contains("_aws_signing") && !payload.contains("fixture-")
+    assert zoaholic.json.get(payload, "stream").is_empty() && zoaholic.json.get(payload, "model").is_empty()
+    let pooled = r#"{"provider":"p","engine":"aws","api":"ak:sk","base_url":"https://bedrock-runtime.eu-west-1.amazonaws.com"}"#
+    assert preview(pooled, Request { model: "v" }) is .Some(r) && r.url.ends_with("/model/v/invoke") &&
+        r.aws_region == "eu-west-1" && r.aws_userpwd == "ak:sk"
+    assert preview(pooled.replace("ak:sk", "missing"), Request { model: "v" }).is_none()
+}
+
+priv const ACCOUNTS: str = r#"{"bound":{"account":{"type":"codex","access_token":"active-value","refresh_token":"private-refresh","status":"active","expires_at":2000,"account_id":"fixture-account","project_id":"unit-project"}}}"#
+
+test "OAuth resolution isolates provider, type, account status, expiry and destination" {
+    let cfg = r#"{"api_keys":[{"api":"caller"}],"providers":[{"provider":"bound","engine":"codex","api":["missing","account"],"model":["m"],"preferences":{"headers":{"Authorization":"wrong","ChatGPT-Account-Id":"wrong"},"proxy":"https://unexpected.invalid"}}]}"#
+    let state = new_state()
+    let auth = authenticate(cfg, "caller", "")
+    let request = Request { model: "m" }
+    let result = plan(mut state, cfg, auth, request, 1_000_000, ACCOUNTS)
+    assert result.status == 200 && result.routes.len() == 1
+    let route = result.routes[0]
+    assert route.provider_key_index == 1 && route.dialect == "responses" && route.stream
+    assert route.url == "https://chatgpt.com/backend-api/codex/responses"
+    assert route.proxy.is_empty() && !route.headers.contains("wrong") && !route.headers.contains("private-refresh")
+    assert zoaholic.json.text(route.headers, "Authorization") == "Bearer active-value"
+    assert zoaholic.json.text(route.headers, "ChatGPT-Account-Id") == "fixture-account"
+    let input = r#"{"input":"hello","max_tokens":100,"store":true}"#
+    let body = finalize_body(route, apply_overrides(route, input))
+    assert zoaholic.json.get(body, "input").starts_with("[") && !zoaholic.json.flag(body, "store", true)
+    assert !body.contains("max_tokens") && zoaholic.json.flag(body, "stream", false)
+    assert plan(mut state, cfg, auth, request, 2_000_000, ACCOUNTS).status == 503
+    for invalid in ["{}", ACCOUNTS.replace("active\"", "disabled\""), ACCOUNTS.replace("bound", "other"),
+                    ACCOUNTS.replace("codex", "grok"), ACCOUNTS.replace("active-value", "account")] {
+        assert plan(mut state, cfg, auth, request, 1_000_000, invalid).routes.is_empty()
+    }
+    let bad = r#"{"provider":"bound","engine":"codex","api":"account","base_url":"https://untrusted.invalid"}"#
+    assert preview(bad, request, 1_000_000, ACCOUNTS).is_none()
+    let ordinary = r#"{"provider":"bound","engine":"openai","api":"oauth:account"}"#
+    assert preview(ordinary, request, 1_000_000, ACCOUNTS).is_none()
+    assert preview(ordinary.replace("oauth:", ""), request, 1_000_000, ACCOUNTS).is_none()
+    let changed = r#"{"provider":"bound","engine":"codex","auth_mode":"api_key","api":"account"}"#
+    assert preview(changed, request, 1_000_000, ACCOUNTS).is_none()
+    assert !save_state(state).contains("active-value")
+}
+
+test "Cloud Code Assist routes use signed-in project metadata and Gemini request envelopes" {
+    let input = r#"{"contents":[],"system_instruction":{"parts":[{"text":"hi"}]},"tools":[{"function_declarations":[{"name":"f","parameters":{"type":"OBJECT"}}]}]}"#
+    for engine in ["gemini-cli", "antigravity"] {
+        let provider = r#"{"provider":"bound","engine":"ENGINE","api":["oauth:account"]}"#.replace("ENGINE", engine)
+        let credentials = ACCOUNTS.replace("codex", engine)
+        let request = Request { model: "model-a", stream: true }
+        let route = preview(provider, request, 1_000_000, credentials) ?? Route {}
+        assert route.url.ends_with("/v1internal:streamGenerateContent?alt=sse") && route.dialect == "gemini"
+        assert !route.headers.contains("x-goog-api-key") && !route.url.contains("active-value")
+        let body = finalize_body(route, apply_overrides(route, input))
+        assert zoaholic.json.text(body, "project") == "unit-project" && zoaholic.json.text(body, "model") == "model-a"
+        let request_body = zoaholic.json.get(body, "request")
+        assert request_body.contains("systemInstruction") && request_body.contains("parametersJsonSchema")
+        assert !request_body.contains("system_instruction") && !request_body.contains("active-value")
+    }
+}
+
+test "Vertex normalizes overrides before field merge and never includes a duplicate generation config" {
+    let provider = r#"{"provider":"bound","engine":"vertex-gemini","api":["account"],"preferences":{"post_body_parameter_overrides":{"all":{"generationConfig":{"temperature":0.2},"safetySettings":[]}}}}"#
+    let credentials = ACCOUNTS.replace("codex", "vertex-gemini")
+    let req = Request { model: "g", stream: true }
+    let route = preview(provider, req, 1000, credentials) ?? Route {}
+    assert route.url.contains("/projects/unit-project/locations/global/publishers/google/models/g:streamGenerateContent")
+    let body = r#"{"contents":[],"generationConfig":{"maxOutputTokens":77},"safety_settings":[{}]}"#
+    let value = finalize_body(route, apply_overrides(route, body))
+    assert !value.contains("generationConfig") && !value.contains("safetySettings")
+    let settings = zoaholic.json.get(value, "generation_config")
+    assert zoaholic.json.integer(settings, "maxOutputTokens", 0) == 77
+    assert zoaholic.json.number(settings, "temperature", 0.0) == 0.2
+    assert zoaholic.json.get(value, "safety_settings") == "[]"
+    let untrusted = zoaholic.json.set(provider, "base_url", r#""https://other.invalid""#)
+    assert oauth_models(untrusted, credentials, 1000) is .Some(models_route) &&
+        models_route.url.starts_with("https://aiplatform.googleapis.com/v1beta1/publishers/google/models")
+}
+
+test "Vertex Claude removes unsupported betas and sampling settings; Claude Code uses bearer credentials" {
+    let vertex = r#"{"provider":"bound","engine":"vertex-claude","api":"account"}"#
+    let request = Request { model: "claude-4-8", stream: true }
+    let credentials = ACCOUNTS.replace("codex", "vertex-claude")
+    let route = preview(vertex, request, 1000, credentials) ?? Route {}
+    assert route.url.ends_with("publishers/anthropic/models/claude-4-8:streamRawPredict")
+    let body = r#"{"model":"example","thinking":{"type":"enabled","budget_tokens":1000},"temperature":0.5,"anthropic_beta":["oauth-private","supported"]}"#
+    let value = finalize_body(route, body)
+    assert !value.contains("temperature") && !value.contains("oauth-private") && !value.contains("example")
+    assert value.contains("adaptive") && value.contains("supported") && value.contains("vertex-2023-10-16")
+    assert zoaholic.json.flag(value, "stream", false)
+    let claude = vertex.replace("vertex-claude", "claude-code")
+    let native = preview(claude, request, 1000, ACCOUNTS.replace("codex", "claude-code")) ?? Route {}
+    assert native.url == "https://api.anthropic.com/v1/messages" && native.dialect == "claude"
+    assert !native.headers.contains("x-api-key") && zoaholic.json.text(native.headers, "Authorization") == "Bearer active-value"
+}

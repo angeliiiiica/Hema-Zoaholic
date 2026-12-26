@@ -1,0 +1,126 @@
+namespace zoaholic.dialect
+
+// A forced-stream Claude provider may send signed thinking, redacted
+// blocks, citations or server tools. When the caller is also Claude, retain
+// the exact block order and metadata needed for the next conversation turn.
+priv struct ClaudeSlot {
+    initial: std.json.Value = .Null
+    text: str = ""
+    signature: str = ""
+    arguments: str = ""
+    citations: Vec<std.json.Value> = []
+}
+
+priv struct ClaudeAssembly {
+    message: std.json.Value = .Null
+    delta: std.json.Value = .Null
+    counts: std.json.Value = .Null
+    slots: Vec<ClaudeSlot> = []
+}
+
+priv fn update_object(base: Node, update: Node) -> std.json.Value {
+    let changes: Vec<(str, std.json.Value)> = []
+    for key in update.keys() { changes.push((key.clone(), update.get(key).json())) }
+    patch(base, [], move changes)
+}
+
+priv fn claude_fragment(mut part: ClaudeSlot, delta: Node) {
+    let kind = delta.text("type")
+    if kind == "text_delta" { part.text.push(delta.text("text")) }
+    else if kind == "thinking_delta" { part.text.push(delta.text("thinking")) }
+    else if kind == "signature_delta" { part.signature.push(delta.text("signature")) }
+    else if kind == "input_json_delta" { part.arguments.push(delta.text("partial_json")) }
+    else if kind == "citations_delta" && delta.get("citation").exists() {
+        part.citations.push(delta.get("citation").json())
+    }
+}
+
+priv fn assemble_claude_event(mut s: Stream, root: Node, kind: str) -> bool {
+    if kind == "message_start" {
+        let message = root.get("message")
+        if !message.object() { return false }
+        stream_meta(mut s, message)
+        s.claude.message = patch(message, ["content", "usage"], [])
+        s.claude.counts = message.get("usage").json()
+        let content = message.get("content")
+        if content.count() > 4096 { return false }
+        for i in 0..content.count() {
+            s.claude.slots.push(ClaudeSlot { initial: content.at(i).json() })
+            s.semantic = true
+        }
+    } else if kind == "content_block_start" || kind == "content_block_delta" {
+        let index = choice_index(root, 0)
+        if index >= 4096 { return false }
+        if s.claude.slots.len() <= index {
+            s.claude.slots.reserve(index + 1 - s.claude.slots.len())
+            while s.claude.slots.len() <= index { s.claude.slots.push(ClaudeSlot {}) }
+        }
+        if kind == "content_block_start" {
+            let part = root.get("content_block")
+            if !part.object() { return false }
+            let tag = part.text("type")
+            if (tag != "text" && tag != "thinking") || !part.text(tag).is_empty() { s.semantic = true }
+            s.claude.slots[index].initial = part.json()
+        } else {
+            let delta = root.get("delta")
+            if s.claude.slots[index].initial.is_null() {
+                let tag = if delta.text("type") == "thinking_delta" { "thinking" } else { "text" }
+                s.claude.slots[index].initial = obj([("type", .Str(tag))])
+            }
+            claude_fragment(mut s.claude.slots[index], delta)
+            s.semantic = true
+        }
+    } else if kind == "message_delta" {
+        s.claude.delta = update_object(node(s.claude.delta), root.get("delta"))
+        s.claude.counts = update_object(node(s.claude.counts), root.get("usage"))
+        set_reason(mut s, 0, root.get("delta").text("stop_reason"))
+    }
+    true
+}
+
+priv fn finish_claude_slot(slot: ClaudeSlot) -> std.json.Value {
+    let part = node(slot.initial)
+    let kind = part.text("type")
+    let fields: Vec<(str, std.json.Value)> = []
+    if kind == "text" || kind == "thinking" {
+        let text = part.text(kind)
+        text.push(slot.text)
+        fields.push((kind, .Str(text)))
+    }
+    if !slot.signature.is_empty() {
+        let signature = part.text("signature")
+        signature.push(slot.signature)
+        fields.push(("signature", .Str(signature)))
+    }
+    if !slot.arguments.is_empty() {
+        let args = parse_json(slot.arguments)
+        if !args.is_object() { return .Null }
+        fields.push(("input", args))
+    }
+    if !slot.citations.is_empty() {
+        let citations: Vec<std.json.Value> = []
+        let initial = part.get("citations")
+        for i in 0..initial.count() { citations.push(initial.at(i).json()) }
+        citations.append_cloned(slot.citations)
+        fields.push(("citations", list(move citations)))
+    }
+    patch(part, [], move fields)
+}
+
+priv fn finish_claude_assembly(s: Stream) -> Option<str> {
+    let content: Vec<std.json.Value> = []
+    for slot in s.claude.slots {
+        if slot.initial.is_null() { continue }
+        let complete = finish_claude_slot(slot)
+        if complete.is_null() { return .None }
+        content.push(complete)
+    }
+    if content.is_empty() && s.claude.message.is_null() { return .None }
+    let message = update_object(node(s.claude.message), node(s.claude.delta))
+    let counts = if s.claude.counts.is_object() { s.claude.counts.clone() } else { render_usage(s.usage, "claude") }
+    let response = patch(node(message), [], [
+        ("type", .Str("message")), ("role", .Str("assistant")), ("model", string(s.model)),
+        ("id", .Str(fallback(s.id, "msg_gateway"))), ("content", list(move content)), ("usage", counts),
+    ])
+    .Some(response.encode())
+}

@@ -1,0 +1,91 @@
+namespace zoaholic.routing
+
+test "restricted wildcard expansion intersects on actual upstream model, not just provider" {
+    let config = r#"{"api_keys":[{"id":"top","api":"outer","model":["p/public-a"]},{"id":"sub","parent_id":"top","api":"inner","model":["all"]}],"providers":[{"provider":"p","model":[{"upstream-a":"public-a"},{"upstream-b":"public-b"}]},{"provider":"q","model":["public-a"]}]}"#
+    let key = authenticate(config, "inner", "")
+    let inv = inventory(config)
+    let result = candidates(inv, key, "public-*")
+    assert result.len() == 1 && result[0].upstream == "upstream-a"
+    assert inv.channels[result[0].slot].name == "p"
+    assert candidates(inv, key, "public-b").is_empty()
+    assert !models(config, key, "chat").contains("public-b")
+    assert !models(config, key, "chat").contains("upstream-a")
+    assert models(config, key, "gemini").contains("models/public-a")
+    assert models(config, key, "claude").contains(r#""first_id":"public-a""#)
+}
+
+test "slash names are literals unless qualified by a configured channel" {
+    let base = r#"{"api_keys":[{"api":"caller","model":["RULE"]}],"providers":[{"provider":"relay","model_prefix":"vendor/","model":["a"]}]}"#
+    for rule in ["vendor/a", "<vendor/a>", "relay/vendor/a", "relay/*"] {
+        let config = base.replace("RULE", rule)
+        let key = authenticate(config, "caller", "")
+        assert models(config, key, "chat").contains("vendor/a")
+        let routes = candidates(inventory(config), key, "vendor/a")
+        assert routes.len() == 1 && routes[0].upstream == "a"
+    }
+    let clash = base.replace("relay", "vendor").replace("RULE", "vendor/a")
+    assert models(clash, authenticate(clash, "caller", ""), "chat").contains("vendor/a")
+}
+
+test "sub-channel inherits credential pool, restrictions and parent master switch" {
+    let config = r#"{"api_keys":[{"api":"caller","groups":["a"]}],"providers":[{"provider":"p","api":["k"],"engine":"openai","groups":["a"],"enabled":true,"model":["primary"],"sub_channels":[{"engine":"openai","model":[{"primary":"alt"}],"enabled":true},{"engine":"openai","api":["!disabled"],"model":["hidden"]}]}]}"#
+    let key = authenticate(config, "caller", "")
+    let inv = inventory(config)
+    assert inv.channels.len() == 3
+    assert inv.channels[1].name == "p:openai" && inv.channels[1].pool == "p"
+    assert inv.channels[1].secrets == ["k"]
+    assert candidates(inv, key, "primary").len() == 1
+    assert candidates(inv, key, "hidden").is_empty()
+    let match_list = candidates(inv, key, "alt")
+    assert match_list.len() == 1 && match_list[0].slot == 1 && match_list[0].upstream == "primary"
+    let off = config.replace(r#""enabled":true,"model""#, r#""enabled":false,"model""#)
+    assert candidates(inventory(off), key, "alt").is_empty()
+    assert models_by_groups(config, r#"["other"]"#) == "[]"
+}
+
+test "ancestor group intersection, explicit empties and exclusions constrain the catalog and real targets" {
+    let base = r#"{"api_keys":[{"id":"root","api":"a","groups":["one"],"preferences":{"excluded_models":["p/private*"]}},{"id":"leaf","api":"b","parent_id":"root","groups":["two","one"],"preferences":{"excluded_models":[]}}],"providers":[{"provider":"p","groups":["one"],"model":["public","private-1",{"private-2":"other"}]},{"provider":"q","groups":["two"],"model":["public","extra"]}]}"#
+    let key = authenticate(base, "b", "")
+    let inv = inventory(base)
+    let results = candidates(inv, key, "public")
+    assert results.len() == 1 && inv.channels[results[0].slot].name == "p"
+    assert candidates(inv, key, "private-1").is_empty()
+    assert candidates(inv, key, "other").is_empty()
+    assert candidates(inv, key, "extra").is_empty()
+    let no_groups = base.replace(r#"["two","one"]"#, "[]")
+    assert candidates(inv, authenticate(no_groups, "b", ""), "public").is_empty()
+    let no_models = base.replace(r#""api":"a""#, r#""api":"a","model":[]"#)
+    assert candidates(inv, authenticate(no_models, "b", ""), "public").is_empty()
+}
+
+test "pool sharing is explicit, exact prefixed requests keep their configured upstream" {
+    let config = r#"{"api_keys":[{"api":"caller"}],"providers":[{"provider":"plain","model":["chat"]},{"provider":"alias","model_prefix":"[test]","model":[{"raw":"chat"}],"preferences":{"pool_sharing":true}}]}"#
+    let key = authenticate(config, "caller", "")
+    let inv = inventory(config)
+    assert candidates(inv, key, "chat").len() == 2
+    let specific = candidates(inv, key, "[test]chat")
+    assert specific.len() == 1 && specific[0].upstream == "raw"
+    assert candidates(inventory(config.replace("true", "false")), key, "chat").len() == 1
+}
+
+test "virtual chain preserves target group order, real aliases and a separate fallback pool" {
+    let config = r#"{"api_keys":[{"api":"caller","model":["entry"]}],"providers":[{"provider":"last","model":["entry"]},{"provider":"a","model":["first"]},{"provider":"b","model":[{"origin":"second"}]}],"preferences":{"virtual_models":{"entry":{"chain":[{"type":"model","value":"first"},{"type":"channel","value":"b","model":"second"}]}}}}"#
+    let key = authenticate(config, "caller", "")
+    let matches = candidates(inventory(config), key, "entry")
+    assert matches.len() == 3
+    assert matches[0].upstream == "first" && matches[0].priority == 0
+    assert matches[1].upstream == "origin" && matches[1].priority == 1
+    assert matches[2].upstream == "entry" && matches[2].priority == 2
+    assert candidates(inventory(config), key, "first").is_empty()
+}
+
+test "generated sub-channel names are stable for siblings and cannot shadow another provider" {
+    let config = r#"{"providers":[{"provider":"p","sub_channels":[{"engine":"claude"},{"engine":"claude"}]},{"provider":"q"}]}"#
+    assert validate(config).is_empty()
+    let inv = inventory(config)
+    assert inv.channels[1].name == "p:claude" && inv.channels[2].name == "p:claude:1"
+    assert !validate(config.replace(r#""q""#, r#""p:claude""#)).is_empty()
+    assert !validate(config.replace(r#""q""#, r#""p:claude:1""#)).is_empty()
+    let first = r#"{"providers":[{"provider":"p:claude"},{"provider":"p","sub_channels":[{"engine":"claude"}]}]}"#
+    assert !validate(first).is_empty()
+}

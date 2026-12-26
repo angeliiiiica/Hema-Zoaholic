@@ -1,0 +1,110 @@
+namespace zoaholic.admin
+
+priv fn blank_request() -> Request {
+    Request {
+        method: "GET", path: "", query: "{}", body: "", token: "",
+        client_ip: "", config: "{}", identity: "", now: 0, logs: "[]", oauth: "{}", refresh_engines: "[]"
+    }
+}
+
+priv fn dispatch(method: str, path: str, body: str, token: str, config: str, identity: str) -> Reply needs { zoaholic.security.Crypto } {
+    let state = zoaholic.routing.new_state()
+    let flows = new_flows()
+    handle(Request { method, path, body, token, config, identity, now: 1000, query: "{}", client_ip: "", logs: "[]", oauth: "{}", refresh_engines: "[]" }, mut state, mut flows, [])
+}
+
+test "all console operations validate setup and administrator before execution" {
+    provide { zoaholic.security.Crypto } {
+        let status = dispatch("GET", "/setup/status", "", "", CONTROL_FIXTURE, "")
+        assert zoaholic.json.text(status.body, "config_storage") == "database"
+        assert zoaholic.json.flag(status.body, "requires_admin_key", false)
+        assert !status.body.contains("fixture-root")
+        assert dispatch("GET", "/v1/api_config", "", "fixture-root", CONTROL_FIXTURE, "").status == 503
+        let seed = dispatch("POST", "/setup/init", SETUP_FIXTURE, "fixture-root", CONTROL_FIXTURE, "")
+        assert seed.status == 200
+        let identity = seed.identity
+        for route in ["/v1/api_config", "/v1/channels", "/v1/playground/keys", "/v1/plugins",
+                      "/v1/system/version", "/v1/workspace/tree", "/v1/stats/dashboard", "/v1/logs"] {
+            assert dispatch("GET", route, "", "", CONTROL_FIXTURE, identity).status == 403
+            assert dispatch("GET", route, "", "fixture-leaf", CONTROL_FIXTURE, identity).status == 403
+        }
+        for route in ["/v1/channels/test", "/v1/channels/fetch_models", "/v1/channels/balance"] {
+            assert dispatch("POST", route, "{}", "fixture-root", CONTROL_FIXTURE, identity).status == 0
+            assert dispatch("POST", route, "{}", "fixture-leaf", CONTROL_FIXTURE, identity).status == 403
+            assert dispatch("POST", route, "[]", "fixture-root", CONTROL_FIXTURE, identity).status == 400
+        }
+        assert dispatch("GET", "/auth/me", "", "fixture-root", CONTROL_FIXTURE, identity).status == 403
+        let login_reply = dispatch("POST", "/auth/login", SETUP_FIXTURE, "", CONTROL_FIXTURE, identity)
+        let session = zoaholic.json.text(login_reply.body, "access_token")
+        let unsafe = zoaholic.json.set("{}", "api_key", zoaholic.json.quote(session))
+        assert dispatch("POST", "/v1/channels/test", unsafe, session, CONTROL_FIXTURE, identity).status == 400
+        let me = dispatch("GET", "/auth/me", "", session, CONTROL_FIXTURE, identity)
+        assert me.status == 200
+        assert zoaholic.json.text(me.body, "username") == "console"
+        assert !me.body.contains("fixture")
+        let config_reply = dispatch("GET", "/v1/api_config", "", session, CONTROL_FIXTURE, identity)
+        assert config_reply.status == 200
+        assert !config_reply.body.contains("jwt_secret")
+        assert !config_reply.body.contains("password_hash")
+        assert dispatch("GET", "/v1/api_config", "", "$session-invalid", CONTROL_FIXTURE, identity).status == 403
+    }
+}
+
+test "native plugin toggles round trip through configuration" {
+    let list = plugin_route("GET", "/v1/plugins", CONTROL_FIXTURE)
+    assert zoaholic.json.integer(list.body, "total", 0) == 10
+    let disabled = plugin_route("POST", "/v1/plugins/force_stream/disable", CONTROL_FIXTURE)
+    assert disabled.status == 200
+    let plugin = plugin_route("GET", "/v1/plugins/force_stream", disabled.config)
+    assert !zoaholic.json.flag(plugin.body, "enabled", true)
+    let enabled = plugin_route("POST", "/v1/plugins/force_stream/enable", disabled.config)
+    assert enabled.status == 200
+    assert zoaholic.json.flag(plugin_route("GET", "/v1/plugins/force_stream", enabled.config).body, "enabled", false)
+    assert plugin_route("POST", "/v1/plugins/unknown/enable", CONTROL_FIXTURE).status == 404
+    assert plugin_route("POST", "/v1/plugins/upload", CONTROL_FIXTURE).status == 501
+}
+
+test "workspace can only edit its virtual document through validated updates" {
+    let path = r#"{"path":"api.json"}"#
+    let req1 = Request { path: "/v1/workspace/read", query: path, config: CONTROL_FIXTURE, now: 500, ..blank_request() }
+    let entry = workspace_route(req1)
+    assert entry.status == 200
+    let data = zoaholic.json.text(entry.body, "content")
+    let edited = zoaholic.json.set(path, "content", zoaholic.json.quote(data.replace("first", "renamed")))
+    let req2 = Request { method: "POST", path: "/v1/workspace/write", body: edited, config: CONTROL_FIXTURE, now: 501, ..blank_request() }
+    let saved = workspace_route(req2)
+    assert saved.status == 200
+    assert saved.config.contains("renamed")
+    let doc = zoaholic.json.set(saved.config, "preferences", r#"{"model_timeout":90}"#)
+    let updated = zoaholic.json.set(path, "content", zoaholic.json.quote(doc))
+    let req_edit = Request { body: updated, ..req2 }
+    let full = workspace_route(req_edit)
+    assert full.status == 200
+    assert !full.config.contains("key_to_delete")
+    assert full.config.contains("model_timeout")
+    let broken = zoaholic.json.set(path, "content", zoaholic.json.quote(doc.replace("90", "-1")))
+    let req_invalid = Request { body: broken, ..req2 }
+    assert workspace_route(req_invalid).status == 400
+    let denied = r#"{"path":"../api.json","content":"{}"}"#
+    let req3 = Request { path: "/v1/workspace/read", query: denied, config: CONTROL_FIXTURE, now: 501, ..blank_request() }
+    assert workspace_route(req3).status == 403
+    let req4 = Request { method: "POST", path: "/v1/workspace/write", body: denied, config: CONTROL_FIXTURE, now: 501, ..blank_request() }
+    assert workspace_route(req4).status == 403
+    let req5 = Request { method: "POST", path: "/v1/workspace/delete", body: path, config: CONTROL_FIXTURE, now: 501, ..blank_request() }
+    assert workspace_route(req5).status == 403
+}
+
+test "readiness requires identity and keys and native settings expose the real row limit" {
+    let identity = r#"{"username":"console","password_hash":"fixture","jwt_secret":"fixture"}"#
+    assert !ready(CONTROL_FIXTURE, "{}")
+    assert !ready("{}", identity)
+    assert ready(CONTROL_FIXTURE, identity)
+    for keep in [0u64, 23, 10000] {
+        let req = Request { path: "/v1/system/version", retain: keep, ..blank_request() }
+        let version = system_route(req, [])
+        let caps = zoaholic.json.get(version.body, "capabilities")
+        assert zoaholic.json.integer(caps, "log_retention_rows", -1) == keep.to_i64()
+        assert !zoaholic.json.flag(caps, "log_raw_payloads", true)
+        assert !zoaholic.json.flag(caps, "proxy_key_template", true)
+    }
+}

@@ -1,0 +1,252 @@
+namespace zoaholic
+
+/// The event loop is the only writer to application state. Upstream I/O runs
+/// in the curl multi pool while other connections receive requests and SSE.
+priv struct Client {
+    fd: i32
+    ip: str
+    reader: zoaholic.net.Reader = zoaholic.net.reader()
+    output: zoaholic.net.Output = zoaholic.net.Output {}
+    job: Option<Job> = .None
+    accepted: i64
+    touched: i64
+    busy: bool = false
+    calls: u64 = 0
+    buffered: bool = false
+    sending_since: i64 = 0
+    ws: zoaholic.ws.Session = zoaholic.ws.session()
+    frame_since: i64 = 0
+}
+
+priv fn wall() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1000000 }
+
+priv fn disconnect(move client: Client, mut app: App, db: zoaholic.store.Database, now: i64)
+    needs { std.sys.Net, zoaholic.net.IO, zoaholic.store.SQLite } {
+    if move client.job is .Some(job) { abandon(move job, mut app, db, now) }
+    zoaholic.net.close_fd(client.fd)
+}
+
+priv fn abort_request(mut c: Client, code: i32) {
+    c.busy = true
+    c.output.keep = false
+    if code == 426 {
+        c.output.json(426, r#"{"detail":"WebSocket version 13 required"}"#, "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n")
+    } else { c.output.problem(code, "Request refused") }
+}
+
+priv fn websocket_access(c: Client, app: App, now: i64) -> i32 needs { zoaholic.security.Crypto } {
+    let req = c.reader.request
+    let ip = client_address(c.ip, req, app.options.trusted)
+    if !zoaholic.routing.global_allowed(app.config, ip) { return 403 }
+    let access = caller(app, req.token, ip, now)
+    if access.status != 200 { return access.status }
+    if !app.healthy { return 503 }
+    200
+}
+
+priv fn upgrade(mut c: Client, app: App, now: i64) needs { zoaholic.security.Crypto } {
+    let origin = c.reader.request.origin
+    if !origin.is_empty() && origin != "http://${c.reader.request.host}" && origin != "https://${c.reader.request.host}"
+        && cors(origin, app.options.origins).is_empty() {
+        abort_request(mut c, 403)
+        return
+    }
+    let status = websocket_access(c, app, now)
+    if status != 200 { abort_request(mut c, status); return }
+    if !http.write_websocket_upgrade(mut c.output.bytes, c.reader.request.websocket_key, "", "") {
+        abort_request(mut c, 400)
+        return
+    }
+    c.output.websocket = true
+    c.output.keep = true
+    c.output.finished = true
+    c.output.status = 101
+    // Retain the handshake identity and trusted proxy headers, never a key
+    // index. Each create goes through the ordinary POST handler afresh.
+    c.reader.request.method = "POST"
+    c.reader.request.content_type = zoaholic.net.JSON
+    c.reader.request.websocket_key = ""
+}
+
+priv fn websocket_message(mut c: Client, raw: str, mut app: App, db: zoaholic.store.Database, now: i64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, zoaholic.security.Crypto, zoaholic.store.SQLite } {
+    c.busy = true
+    if websocket_access(c, app, now) != 200 {
+        c.ws.close(mut c.output.bytes, 1008)
+        return
+    }
+    match zoaholic.ws.request(raw) {
+        .Err(message) => c.output.problem(400, message),
+        .Ok(body) => {
+            if body.len() > app.options.max_request { c.output.problem(413, "Request too large"); return }
+            c.reader.request.body.push_str(body)
+            c.job = dispatch(c.reader.request, c.ip, mut app, db, now, mut c.output)
+            c.reader.request.body = std.bytes.Bytes.new()
+        },
+    }
+}
+
+priv fn websocket_input(mut c: Client, mut app: App, db: zoaholic.store.Database, now: i64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, zoaholic.security.Crypto, zoaholic.store.SQLite } {
+    c.buffered = false
+    if c.ws.closing { return }
+    let limit = std.num.min(app.options.max_ws, app.options.max_request)
+    // Bound work per turn even when a client batches thousands of tiny
+    // frames. Only request an immediate poll when there is runnable work.
+    for _ in 0..16 {
+        if !c.busy && c.ws.queued.is_some() {
+            let request = std.mem.replace(mut c.ws.queued, .None)
+            if move request is .Some(raw) { websocket_message(mut c, raw, mut app, db, now) }
+        }
+        if c.ws.closing || c.output.pending() >= 262144 || c.reader.input.is_empty() { break }
+        if !c.ws.consume(mut c.reader.input, mut c.output.bytes, limit) { break }
+    } else {
+        c.buffered = (!c.busy && c.ws.queued.is_some()) ||
+            (!c.reader.input.is_empty() && c.ws.readable(c.reader.input))
+    }
+    if c.ws.partial() || (!c.reader.input.is_empty() && c.ws.readable(c.reader.input)) {
+        if c.frame_since == 0 { c.frame_since = now }
+        if now - c.frame_since > 120000 { c.ws.close(mut c.output.bytes, 1008) }
+    } else { c.frame_since = 0 }
+}
+
+priv fn handle_socket(mut c: Client, ready: bool, mut app: App, db: zoaholic.store.Database, now: i64) -> bool
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, zoaholic.net.IO, zoaholic.security.Crypto, zoaholic.store.SQLite } {
+    if ready && c.output.pending() == 0 {
+        let count = zoaholic.net.receive(c.fd, mut c.reader.input)
+        if count < 0 { return false }
+        if count > 0 { c.touched = now }
+    }
+    if c.output.websocket {
+        websocket_input(mut c, mut app, db, now)
+    } else if !c.busy {
+        if now - c.touched > 30000 || now - c.accepted > 120000 { return false }
+        if c.reader.input.is_empty() { return true }
+        c.buffered = false
+        let status = c.reader.advance(app.options.max_request)
+        if status == 200 {
+            c.busy = true
+            c.calls += 1
+            c.output.keep = c.reader.request.keep_alive && c.calls < 100
+            c.output.head_only = c.reader.request.method == "HEAD"
+            if !c.reader.request.websocket_key.is_empty() { upgrade(mut c, app, now) }
+            else {
+                c.job = dispatch(c.reader.request, c.ip, mut app, db, now, mut c.output)
+                // Release potentially large input buffers before reading a stream.
+                c.reader.next()
+            }
+        } else if status > 0 {
+            abort_request(mut c, status)
+        } else if c.reader.send_continue {
+            c.reader.send_continue = false
+            c.output.bytes.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+        }
+    }
+    if !c.ws.closing && c.job.is_some() && c.output.pending() < 262144 {
+        let active = std.mem.replace(mut c.job, .None)
+        if move active is .Some(job) {
+            if advance(mut job, mut app, db, now, mut c.output) {
+                c.job = .Some(move job)
+            }
+        }
+    }
+    if c.output.pending() > 0 {
+        if c.sending_since == 0 { c.sending_since = now }
+        if now - c.sending_since > 60000 { return false }
+        let written = c.output.write(c.fd)
+        if written < 0 { return false }
+        if written > 0 { c.touched = now; c.sending_since = now }
+        if c.output.pending() == 0 { c.sending_since = 0 }
+    }
+    if c.ws.closing && c.output.pending() == 0 { return false }
+    if c.output.pending() == 0 && c.output.finished {
+        if !c.output.keep { return false }
+        let upgraded = c.output.websocket
+        c.output = zoaholic.net.Output { websocket: upgraded, keep: upgraded }
+        c.busy = false
+        c.buffered = !c.reader.input.is_empty() || c.ws.queued.is_some()
+        c.accepted = now
+        c.touched = now
+    }
+    true
+}
+
+priv fn accept_ready(listener: std.os.Fd, mut clients: Map<i32, Client>, limit: u64, now: i64)
+    needs { std.sys.Net, zoaholic.net.IO } {
+    for _ in 0..32 {
+        if clients.len() >= limit { break }
+        let fd = zoaholic.net.accept(listener)
+        if fd < 0 { break }
+        let ip = zoaholic.net.address(fd)
+        if ip.is_empty() { zoaholic.net.close_fd(fd); continue }
+        clients.insert(fd, Client { fd: fd, ip: ip, accepted: now, touched: now })
+    }
+}
+
+priv fn serve(mut app: App, db: zoaholic.store.Database) -> u8
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, zoaholic.net.IO, zoaholic.security.Crypto, zoaholic.store.SQLite } {
+    let listener = std.sys.Net.listen(app.options.addr, std.sys.ListenOptions { backlog: 256 }) ?? return report("Cannot bind requested address")
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) ?? return report("Cannot configure listener")
+    let port = std.sys.Net.local_port(listener) ?? return report("Cannot read local port")
+    std.sys.Stdio.eprintln("Zoaholic Blood listening on ${app.options.addr.with_port(port).text()}")
+    let clients: Map<i32, Client> = Map.new()
+    let fds: Vec<i32> = []
+    let modes: Vec<i32> = []
+    let result: u8 = 0
+    loop {
+        fds.clear()
+        modes.clear()
+        let room = clients.len() < app.options.capacity
+        if room {
+            fds.push(listener.borrow().raw_fd())
+            modes.push(1)
+        }
+        let delay: i32 = 500
+        for fd in clients.keys_view() {
+            if clients.get_view(fd) is .Some(c) {
+                fds.push(fd)
+                let want_write = c.output.pending() > 0
+                if c.job.is_some() && !want_write { delay = std.num.min(delay, 50) }
+                if c.buffered && !want_write { delay = 0 }
+                let readable = if c.output.websocket { c.ws.readable(c.reader.input) }
+                    else { !c.busy || c.reader.input.len() < 65536 }
+                modes.push(if want_write { 2 } else if readable { 1 } else { 0 })
+            }
+        }
+        let code = zoaholic.net.IO.wait(fds, mut modes, delay)
+        if code != 0 {
+            if code < 0 { result = report("Network event loop failed") }
+            break
+        }
+        let now = wall()
+        expire_logs(mut app, db, now / 1000)
+        service_accounts(mut app, db, now)
+        app.ws_pool.expire(now, app.epoch)
+        if room && modes[0] != 0 { accept_ready(listener, mut clients, app.options.capacity, now) }
+        let first: u64 = if room { 1 } else { 0 }
+        for i in first..fds.len() {
+            let fd = fds[i]
+            let .Some(c) = clients.remove(fd) else { continue }
+            if handle_socket(mut c, modes[i] != 0, mut app, db, now) {
+                clients.insert(fd, move c)
+            } else { disconnect(move c, mut app, db, now) }
+        }
+    }
+    app.refresh.shutdown()
+    app.ws_pool.shutdown()
+    while !clients.is_empty() {
+        let key = clients.keys_view()[0]
+        if clients.remove(key) is .Some(c) { disconnect(move c, mut app, db, wall()) }
+    }
+    result
+}
+
+priv fn service_accounts(mut app: App, db: zoaholic.store.Database, now: i64)
+    needs { zoaholic.net.IO, zoaholic.store.SQLite } {
+    let updated = app.refresh.tick(app.oauth, app.options.clients, now)
+    if updated.is_empty() { return }
+    app.oauth = updated
+    let change = zoaholic.store.Changes { oauth: app.oauth.clone() }
+    if (try db.save(change)).is_err() { app.healthy = false }
+}

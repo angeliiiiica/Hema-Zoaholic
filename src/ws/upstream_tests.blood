@@ -1,0 +1,104 @@
+namespace zoaholic.ws
+
+test "upstream websocket identity scopes caller, headers, endpoint and proxy without plaintext" {
+    let options = Settings { scope: "client", now: 100, epoch: 1, max_response: 16384, header_ms: 1000 }
+    let req = zoaholic.net.Upstream {
+        url: "https://provider.invalid/v1/responses",
+        headers: r#"{"Authorization":"Bearer fixture"}"#,
+    }
+    let key = connection_key(req, options)
+    assert key.len() == 64 && !key.contains("fixture") && !key.contains("client")
+    assert key != connection_key(req, Settings { scope: "other", ..options.clone() })
+    assert key != connection_key(zoaholic.net.Upstream { headers: "{}", ..req.clone() }, options)
+    assert key != connection_key(zoaholic.net.Upstream { proxy: "http://proxy.invalid", ..req.clone() }, options)
+    assert key != connection_key(zoaholic.net.Upstream { url: "https://second.invalid", ..req.clone() }, options)
+}
+
+test "provider websocket strips transport fields and protects upgrade headers" {
+    let fields = r#"{"model":"fixture","stream":false,"stream_options":{},"background":true,"input":"ok","type":"other"}"#
+    let body = create_body(fields)
+    assert zoaholic.json.text(body, "type") == "response.create"
+    assert zoaholic.json.text(body, "input") == "ok"
+    for key in ["stream", "stream_options", "background"] { assert zoaholic.json.get(body, key).is_empty() }
+    let request = zoaholic.net.Upstream {
+        url: "https://provider.invalid/v1/responses",
+        headers: r#"{"Sec-WebSocket-Key":"ignored","Host":"ignored","Content-Length":"9","Authorization":"Bearer fixture"}"#,
+    }
+    let headers = request.ws_headers() ?? []
+    assert headers.len() == 1 && headers[0].0 == "authorization" && headers[0].1 == "Bearer fixture"
+}
+
+test "provider acknowledgment forbids replay even before client-visible output" {
+    let s = provider()
+    let output = std.bytes.Bytes.new()
+    assert interrupted(s) is .Fallback
+    assert !application_event(mut s, r#"{"type":"response.created"}"#, mut output)
+    s.sent = true
+    s.payload = "request"
+    assert application_event(mut s, "{\n\"type\":\"response.created\"\n}", mut output)
+    assert s.acknowledged && s.payload.is_empty()
+    assert interrupted(s) is .Failed(502)
+    assert output.to_str()? == "data: {\"type\":\"response.created\"}\n\n"
+    assert !application_event(mut s, "invalid", mut output)
+    assert !application_event(mut s, r#"{"type":"a","type":"b"}"#, mut output)
+}
+
+test "upgrade refusal differs from authentication and handshake failures" {
+    assert reject_upgrade(.BadUpgrade { status: 426, why: "" }) is .Fallback
+    assert reject_upgrade(.BadUpgrade { status: 401, why: "" }) is .Failed(401)
+    assert reject_upgrade(.BadUpgrade { status: 429, why: "" }) is .Failed(429)
+    assert reject_upgrade(.BadAcceptKey) is .Failed(502)
+}
+
+test "provider client verifies the upgrade, masks requests and answers coalesced pings" {
+    provide { zoaholic.security.Crypto } {
+        let nonce: [u8; 16] = [8; 16]
+        let headers: Vec<(str, str)> = [("authorization", "Bearer fixture")]
+        let s = provider()
+        s.payload = r#"{"model":"fixture","input":"test","stream":true}"#
+        s.link.client = http.WsClient.connect("fixture.invalid", "/v1/responses", nonce, headers, .None, http.WsClientConfig {})?
+        let handshake = std.text.from_utf8_slice(s.link.client.tx_view())?
+        assert handshake.starts_with("GET /v1/responses HTTP/1.1\r\n")
+        assert handshake.contains("authorization: Bearer fixture")
+        s.link.client.consume_tx(handshake.len())
+        let input = std.bytes.Bytes.new()
+        assert http.write_websocket_upgrade(mut input, std.enc.base64_str(nonce, .Standard), "", "")
+        s.scratch = input.view_of().to_vec()
+        let output = std.bytes.Bytes.new()
+        assert receive_events(mut s, input.len(), mut output) is .Waiting
+        assert s.link.client.phase() == .Open
+        assert queue_request(mut s)
+        let .Frame { frame, consumed } = http.ws_decode_frame(s.link.client.tx_view(), 8192) else { assert false; return }
+        assert frame.masked && frame.opcode == 1
+        assert zoaholic.json.text(std.text.from_utf8(frame.payload)?, "type") == "response.create"
+        s.link.client.consume_tx(consumed)
+        s.sent = true
+        input.clear()
+        http.ws_encode_frame_into(mut input, true, 9, "keepalive", .None)
+        http.ws_encode_frame_into(mut input, true, 1, r#"{"type":"response.created"}"#, .None)
+        s.scratch = input.view_of().to_vec()
+        assert receive_events(mut s, input.len(), mut output) is .Events
+        assert s.acknowledged
+        let .Frame { frame: pong, consumed: pong_size } = http.ws_decode_frame(s.link.client.tx_view(), 125) else { assert false; return }
+        assert pong.masked && pong.opcode == 10 && std.text.from_utf8(pong.payload)? == "keepalive"
+        s.link.client.consume_tx(pong_size)
+        s.link.created = 100
+        s.link.last_used = 200
+        s.link.epoch = 1
+        assert valid_link(s.link, 201, 1)
+        assert !valid_link(s.link, 201, 2)
+        assert !valid_link(s.link, 200 + MAX_IDLE_MS, 1)
+        assert !valid_link(s.link, 99, 1)
+
+        // A prefix of the next frame after the terminal event stays
+        // buffered in the client parser. Never carry it into another turn.
+        s.cacheable = true
+        input.clear()
+        http.ws_encode_frame_into(mut input, true, 1, r#"{"type":"response.completed"}"#, .None)
+        input.push_byte(0x81)
+        s.scratch = input.view_of().to_vec()
+        output.clear()
+        assert receive_events(mut s, input.len(), mut output) is .Events
+        assert s.terminal && !s.cacheable
+    }
+}

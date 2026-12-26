@@ -1,0 +1,72 @@
+namespace zoaholic.net
+
+test "incremental HTTP parsing authenticates one request at a time" {
+    let r = Reader {}
+    r.input.push_str("POST /v1/chat/completions?x=1 HTTP/1.1\r\nHost: test\r\nAuthoriz")
+    assert r.advance(128) == 0
+    r.input.push_str("ation: Bearer sample\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\nhe")
+    assert r.advance(128) == 0
+    assert r.send_continue
+    r.input.push_str("lloGET /v1beta/models?key=demo HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+    assert r.advance(128) == 200
+    assert r.request.body.to_str()? == "hello"
+    assert r.request.path == "/v1/chat/completions"
+    assert r.request.method == "POST"
+    assert r.request.token == "sample"
+    assert r.request.keep_alive
+    assert zoaholic.json.text(r.request.query, "x") == "1"
+    r.next()
+    assert r.advance(128) == 200
+    assert r.request.token == "demo"
+    assert !r.request.keep_alive
+    assert r.request.body.is_empty()
+}
+
+test "chunked HTTP accepts byte-by-byte splits and enforces bounds" {
+    let r = Reader {}
+    let wire = "POST /v1/messages HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\nX-API-Key: local\r\n\r\n2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n"
+    for i in 0..wire.len() {
+        r.input.push_byte(wire.byte(i))
+        let code = r.advance(5)
+        if i + 1 < wire.len() { assert code == 0 } else { assert code == 200 }
+    }
+    assert r.request.body.to_str()? == "abcde"
+    assert r.request.token == "local"
+    let small = Reader {}
+    small.input.push_str(wire)
+    assert small.advance(4) == 413
+}
+
+test "refuse ambiguous requests and traversal before dispatch" {
+    for extra in ["Authorization: Bearer a\r\nauthorization: Bearer b", "X-Api-Key: x\r\nx-api-key: x", "Content-Length: 3\r\nTransfer-Encoding: chunked"] {
+        let r = Reader {}
+        r.input.push_str("POST /v1/messages HTTP/1.1\r\nHost: test\r\n$extra\r\n\r\n")
+        assert r.advance(1024) == 400
+    }
+    for path in ["/%2e%2e/hidden", "/%00", "/x%5cfile", "//test", "/?key=a&key=b"] {
+        let r = Reader {}
+        r.input.push_str("GET $path HTTP/1.1\r\nHost: test\r\n\r\n")
+        assert r.advance(1024) == 400
+    }
+}
+
+test "WebSocket upgrades are restricted to bodyless Responses GET and retain unread bytes" {
+    let key = std.enc.base64_str("0123456789abcdef", .Standard)
+    let head = "GET /v1/responses HTTP/1.1\r\nHost: test\r\nConnection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\nAuthorization: Bearer fixture\r\n"
+    let r = Reader {}
+    r.input.push_str("$head\r\nnext")
+    assert r.advance(1024) == 200
+    assert r.request.token == "fixture" && r.request.websocket_key == key
+    assert r.input.to_str()? == "next"
+    for bad in [
+        head.replace("GET ", "POST "), head.replace("13\r\n", "12\r\n"),
+        head.replace("keep-alive, Upgrade", "close"), head.replace(key, "bad"),
+        head.replace("/v1/responses", "/v1/messages"), "${head}Content-Length: 10\r\n",
+        "${head}Transfer-Encoding: chunked\r\n", "${head}Sec-WebSocket-Key: $key\r\n",
+    ] {
+        let rejected = Reader {}
+        rejected.input.push_str("$bad\r\n")
+        let code = rejected.advance(1024)
+        assert code == 400 || code == 426
+    }
+}

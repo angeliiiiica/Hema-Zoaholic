@@ -11,6 +11,7 @@ import {
 } from 'react';
 
 import { apiFetch } from '../../../lib/api';
+import { providerSettings } from '../../../lib/serverCapabilities';
 import {
   applyDraftChild, childEditorForm, effectiveSubPreferences, ownSubChannelTimeouts,
   readHeaders, serializeSubChannelPreferences, writeHeaders,
@@ -18,7 +19,7 @@ import {
 import { createApiKeyClientId } from '../../../lib/apiKeyClientId';
 import type { EnabledPluginValue } from '../../../lib/pluginEntries';
 import { toastError, toastSuccess, toastWarning, fmtErr } from '../../../components/Toast';
-import { useChannelOAuth } from './useChannelOAuth';
+import { useChannelOAuth, type OAuthManualState } from './useChannelOAuth';
 import type { UseChannelsCoreResult } from './useChannelsCore';
 import type {
   HeaderEntry,
@@ -62,11 +63,7 @@ export interface KeyTestOverride {
   title: string;
 }
 
-export interface OAuthManualState {
-  idx: number;
-  state: string;
-  provider: string;
-}
+export type { OAuthManualState } from './useChannelOAuth';
 
 // 修改原因：Radix Dialog 的 react-remove-scroll 会用带 !important 的 CSS 改写 body 定位，普通内联样式不足以稳定保留移动端列表位置。
 // 修改方式：保存 body 定位相关内联样式的值和优先级，恢复时连同优先级一并还原。
@@ -409,7 +406,8 @@ export function useChannelEditor(core: UseChannelsCoreResult): UseChannelEditorR
       else if (typeof activeProvider.group === 'string' && activeProvider.group.trim()) groups = [activeProvider.group.trim()];
       else if (activeProvider.preferences?.group) groups = [activeProvider.preferences.group.trim()];
 
-      const basePreferences = activeProvider.preferences && typeof activeProvider.preferences === 'object' ? activeProvider.preferences : {};
+      const controls = (engine: string) => channelTypes.find(type => type.id === engine)?.preference_toggles;
+      const basePreferences = providerSettings(activeProvider, controls(activeProvider.engine));
       loadOverrides(basePreferences);
       const rawSubChannels = Array.isArray(activeProvider.sub_channels) ? activeProvider.sub_channels : [];
       const subChannels: SubChannelFormData[] = rawSubChannels.map((sub: any) => {
@@ -419,7 +417,7 @@ export function useChannelEditor(core: UseChannelsCoreResult): UseChannelEditorR
           engine: sub.engine || '',
           models: subModels,
           mappings: subMappings,
-          preferences: sub.preferences && typeof sub.preferences === 'object' ? sub.preferences : {},
+          preferences: providerSettings(sub, controls(sub.engine)),
           enabled: sub.enabled,
           remark: sub.remark || '',
           base_url: sub.base_url || '',
@@ -433,6 +431,7 @@ export function useChannelEditor(core: UseChannelsCoreResult): UseChannelEditorR
         provider: activeProvider.provider || activeProvider.name || '',
         remark: activeProvider.remark || '',
         engine: activeProvider.engine || '',
+        auth_mode: activeProvider.auth_mode,
         base_url: activeProvider.base_url || '',
         token_url: activeProvider.token_url || '',
         api_keys: parsedKeys,
@@ -633,7 +632,14 @@ export function useChannelEditor(core: UseChannelsCoreResult): UseChannelEditorR
         method: 'POST',
         signal: request.signal,
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ engine: sub?.engine || formData.engine, base_url: baseUrl, api_key: firstKey.key, preferences }),
+        body: JSON.stringify({
+          provider: formData.provider,
+          engine: sub?.engine || formData.engine,
+          auth_mode: formData.auth_mode,
+          base_url: baseUrl,
+          api_key: firstKey.key,
+          preferences,
+        }),
       });
       if (request.signal.aborted) return;
       if (!res.ok) {
@@ -989,6 +995,7 @@ export function useChannelEditor(core: UseChannelsCoreResult): UseChannelEditorR
       api: finalApi,
       model: finalModels,
       engine: formData.engine || undefined,
+      auth_mode: formData.auth_mode,
       enabled: formData.enabled,
       groups: formData.groups,
       preferences: { ...serializedPreferences, pool_sharing: normalizedPoolSharing },
@@ -1049,11 +1056,12 @@ export function useChannelEditor(core: UseChannelsCoreResult): UseChannelEditorR
         const parts = String(priceStr || '').split(',').map(s => s.trim());
         const inp = parts[0] || '0';
         const out = parts[1] || '0';
-        if (isNaN(Number(inp)) || isNaN(Number(out))) {
+        const rates = [inp, out, ...parts.slice(2)];
+        if (rates.some(rate => !Number.isFinite(Number(rate)) || Number(rate) < 0)) {
           toastWarning(`模型价格「${trimmed}」的价格值无效，请填写数字`);
           return;
         }
-        validEntries.push([trimmed, `${inp},${out}`]);
+        validEntries.push([trimmed, rates.join(',')]);
       }
       cleanedModelPrice = validEntries.length > 0 ? Object.fromEntries(validEntries) : undefined;
     }
@@ -1082,6 +1090,7 @@ export function useChannelEditor(core: UseChannelsCoreResult): UseChannelEditorR
       api: finalApi,
       model: finalModels,
       engine: formData.engine || undefined,
+      auth_mode: formData.auth_mode,
       enabled: formData.enabled,
       groups: formData.groups,
       preferences: {

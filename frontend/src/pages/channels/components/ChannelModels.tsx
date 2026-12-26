@@ -15,7 +15,7 @@ interface ChannelModelsProps {
   onChange: (next: ModelFields) => void;
   input: string;
   onInput: (text: string) => void;
-  onFetch: () => void;
+  onFetch?: () => void;
   fetching: boolean;
 }
 
@@ -88,9 +88,9 @@ export function ChannelModels({ value, onChange, input, onInput, onFetch, fetchi
           </button>
           <button type="button" className="cm-clear" disabled={!models.length}
             onClick={event => { trigger.current = event.currentTarget; setDialog('clear'); }}>清空</button>
-          <button type="button" className="cm-fetch" disabled={fetching} aria-busy={fetching} onClick={() => onFetch()}>
+          {onFetch && <button type="button" className="cm-fetch" disabled={fetching} aria-busy={fetching} onClick={() => onFetch()}>
             <RefreshCw className={fetching ? 'animate-spin' : undefined} />获取
-          </button>
+          </button>}
         </div>
       </div>
       <div className="cm-box">

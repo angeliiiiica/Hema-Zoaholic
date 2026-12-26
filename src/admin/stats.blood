@@ -1,0 +1,37 @@
+namespace zoaholic.admin
+
+priv fn stats_route(request: Request) -> Reply {
+    let method = request.method
+    let path = request.path
+    let query = request.query
+    let body = request.body
+    let config = request.config
+    let now = request.now
+    let logs = request.logs
+    if method == "POST" && path == "/v1/stats/resolve_prices" {
+        if !object_valid(body) || !zoaholic.json.get(body, "models").starts_with("[") {
+            return problem(400, "Expected a models array")
+        }
+        return ok(zoaholic.routing.resolve_prices(config, body))
+    }
+    if method == "POST" && path == "/v1/logs/cleanup" {
+        return cleanup_logs(body, logs, now, history(logs, config, now))
+    }
+    if method != "GET" { return problem(404, "Unknown console endpoint") }
+    if path == "/v1/outbound_logs" {
+        return problem(501, "Direct outbound HTTP tracing is disabled")
+    }
+    let data = history(logs, config, now)
+    if !data.valid { return problem(503, "Invalid request history") }
+    if path == "/v1/logs" || path.starts_with("/v1/logs/") { return list_logs(path, query, now, data, config) }
+    if path == "/v1/backend_logs" { return backend_logs(query, data) }
+    if path == "/v1/stats/provider_activity" { return activity(data) }
+    let range = date_range(query, now, 24) ?? return problem(400, "Invalid time range")
+    if path == "/v1/stats" { return general_stats(data, range) }
+    if path == "/v1/stats/dashboard" { return dashboard(data, query, range) }
+    if path == "/v1/stats/usage_analysis" { return usage_analysis(query, config, data, range) }
+    if path == "/v1/stats/model_trend" { return model_trend(query, data, range) }
+    if path == "/v1/channel_key_rankings" { return ranking(query, data, range) }
+    if path.starts_with("/v1/stats/key_analytics/") { return key_stats(path, query, config, data, range) }
+    problem(404, "Unknown console endpoint")
+}

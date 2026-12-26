@@ -1,0 +1,28 @@
+namespace zoaholic.store
+
+test "import legacy configuration with anchors, channel aliases and typed values" {
+    let doc = parse_config("defaults: &base\n  engine: openai\n  stream: true\nproviders:\n  - <<: *base\n    provider: 测试\n    model:\n      - upstream: alias\n    api: '00123'\n    timeout: 15\n    ratio: 0.25\n    flag: false\n    value: null\napi_keys: []\n")
+    let arr = zoaholic.json.items(zoaholic.json.get(doc, "providers"))
+    assert arr.len() == 1
+    let p = arr[0]
+    assert zoaholic.json.text(p, "engine") == "openai"
+    assert zoaholic.json.text(p, "provider") == "测试"
+    assert zoaholic.json.flag(p, "stream", false)
+    assert zoaholic.json.text(p, "api") == "00123"
+    assert zoaholic.json.integer(p, "timeout", 0) == 15
+    assert zoaholic.json.number(p, "ratio", 0.0) == 0.25
+    assert !zoaholic.json.flag(p, "flag", true)
+    assert zoaholic.json.get(p, "value") == "null"
+}
+
+test "reject invalid, recursive, ambiguous and tagged configuration" {
+    assert parse_config("").is_empty()
+    assert parse_config("not-an-object").is_empty()
+    assert parse_config("ok: [").is_empty()
+    assert parse_config("a: 1\na: 2").is_empty()
+    assert parse_config("a: &p [*p]").is_empty()
+    assert parse_config("a: !unknown placeholder").is_empty()
+    assert parse_config("a: []\n---\nb: true").is_empty()
+    assert parse_config("a: *undefined").is_empty()
+    assert parse_config(r#"{"a":0,"a":1}"#).is_empty()
+}

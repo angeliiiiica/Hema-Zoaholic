@@ -1,0 +1,44 @@
+namespace zoaholic.ws
+
+/// Only remove the WebSocket envelope. Model authorization, quota checks,
+/// provider selection and usage accounting belong to the normal POST path.
+pub fn request(raw: str) -> Result<str, str> {
+    if !zoaholic.json.valid(raw) || !raw.trim().starts_with("{") {
+        return .Err("Expected a JSON object")
+    }
+    if zoaholic.json.text(raw, "type") != "response.create" {
+        return .Err("Expected a response.create event")
+    }
+    if zoaholic.json.text(raw, "model").trim().is_empty() {
+        return .Err("A model name is required")
+    }
+    let fields: Vec<zoaholic.json.Field> = []
+    for field in move zoaholic.json.fields(raw) {
+        if field.key != "type" && field.key != "stream" { fields.push(field) }
+    }
+    fields.push(zoaholic.json.Field { key: "stream", value: "true" })
+    .Ok(zoaholic.json.object(fields))
+}
+
+pub fn error(mut output: std.bytes.Bytes, code: i32, message: str, category: str) {
+    let text = zoaholic.json.quote(message)
+    let kind = zoaholic.json.quote(category)
+    let payload = "{\"type\":\"error\",\"status\":$code,\"error\":{\"type\":$kind,\"message\":$text}}"
+    http.ws_encode_frame_into(mut output, true, http.WS_OPCODE_TEXT, payload, .None)
+}
+
+/// The dialect stream decoder always hands off complete events with compact
+/// JSON on a single data line, even for fragmented or multi-line upstream SSE.
+pub fn events(mut output: std.bytes.Bytes, wire: str) {
+    for line in std.text.split_views(wire, "\n") {
+        if !line.starts_with("data:") { continue }
+        let value = line[5..line.len()].trim()
+        if value.is_empty() || value == "[DONE]" { continue }
+        if zoaholic.json.text(value, "type") == "error" {
+            let status = std.num.clamp(zoaholic.json.integer(value, "status", 502), 400i64, 599i64)
+            error(mut output, status.to_i32(), "Upstream stream failed", "api_error")
+        } else {
+            http.ws_encode_frame_into(mut output, true, http.WS_OPCODE_TEXT, value, .None)
+        }
+    }
+}

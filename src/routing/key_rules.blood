@@ -1,0 +1,160 @@
+namespace zoaholic.routing
+
+@derive(Copy, Default)
+priv struct RuleResult {
+    priv duration: i64 = 0
+    priv remap: i32 = 0
+    priv retry: Option<bool> = .None
+}
+
+priv fn has_status(raw: str, status: i32) -> bool {
+    for value in single_or_array(raw) {
+        if value == "$status" || zoaholic.json.unquote(value) == "$status" { return true }
+    }
+    false
+}
+
+priv fn has_keyword(raw: str, error: str) -> bool {
+    if raw.is_empty() { return false }
+    let text = lower(error)
+    for word in texts(raw) { if text.contains(lower(word)) { return true } }
+    false
+}
+
+priv fn mapping_code(raw: str) -> i32 {
+    let text = if raw.starts_with("\"") { zoaholic.json.unquote(raw) } else { raw.clone() }
+    let code = std.num.parse_i64(text) ?? return 0
+    if code >= 400 && code <= 599 { code.to_i32() } else { 0 }
+}
+
+/// Declaration order matters. A missing retry value delegates to the normal
+/// HTTP policy. Only a JSON boolean overrides it.
+priv fn match_rule(route: Route, status: i32, error: str, status_only: bool = false) -> RuleResult {
+    if route.byok { return RuleResult {} }
+    let prefs = route.preferences
+    let rules = zoaholic.json.items(zoaholic.json.get(prefs, "key_rules"))
+    if !rules.is_empty() {
+        for rule in rules {
+            let pattern = zoaholic.json.get(rule, "match")
+            let words = zoaholic.json.get(pattern, "keyword")
+            if lower(zoaholic.json.unquote(pattern)) == "default" ||
+               has_status(zoaholic.json.get(pattern, "status"), status) ||
+               (!status_only && has_keyword(words, error)) {
+                let retry = zoaholic.json.get(rule, "retry")
+                return RuleResult {
+                    duration: zoaholic.json.integer(rule, "duration", 0),
+                    remap: mapping_code(zoaholic.json.get(rule, "remap")),
+                    retry: (try std.json.decode<bool>(retry)).ok(),
+                }
+            }
+            // Historical attempts omit upstream error text. An earlier
+            // keyword rule might have won, so no later hint is reliable.
+            if status_only && !texts(words).is_empty() { return RuleResult {} }
+        }
+        return RuleResult {}
+    }
+    let legacy = zoaholic.json.get(prefs, "status_code_overrides")
+    let mapped = mapping_code(zoaholic.json.get(legacy, "$status"))
+    if mapped > 0 { return RuleResult { remap: mapped } }
+    let disable = zoaholic.json.get(prefs, "auto_disable_key")
+    if is_object(disable) {
+        let codes = zoaholic.json.get(disable, "status_codes")
+        let words = zoaholic.json.get(disable, "keywords")
+        if (codes.is_empty() && (status == 401 || status == 403)) || has_status(codes, status) ||
+            (!status_only && has_keyword(words, error)) {
+            let seconds = zoaholic.json.integer(disable, "duration", 0)
+            return RuleResult { duration: if seconds == 0 { -1 } else { seconds }, retry: .Some(true) }
+        }
+        if status_only && !texts(words).is_empty() { return RuleResult {} }
+    }
+    let legacy_cooldown = zoaholic.json.integer(prefs, "cooldown_period", 0)
+    RuleResult { duration: zoaholic.json.integer(prefs, "api_key_cooldown_period", legacy_cooldown) }
+}
+
+/// A status-only explanation of today's key rule. Never include provider
+/// credentials, matching keywords or raw upstream error messages.
+pub fn retry_hint(config: str, provider: str, status: i32) -> str {
+    if status < 400 || status > 599 || provider.is_empty() { return "" }
+    for ch in inventory(config).channels {
+        if ch.name != provider || ch.byok || ch.secrets.is_empty() || ch.secrets[0].is_empty() { continue }
+        let rule = match_rule(Route { preferences: ch.prefs.clone() }, status, "", true)
+        if rule.duration != -1 && rule.duration <= 0 { return "" }
+        let duration = std.num.min(rule.duration, 31_536_000)
+        return "{\"reason\":\"HTTP $status\",\"duration\":$duration}"
+    }
+    ""
+}
+
+pub fn remap(route: Route, status: i32, error: str) -> i32 {
+    let code = match_rule(route, status, error).remap
+    if code > 0 { code } else { status }
+}
+
+priv fn channel_ref(provider: str, model: str) -> str {
+    fingerprint("channel:${provider.len()}:$provider:$model")
+}
+
+priv fn health_update(mut state: State, id: str, success: bool) {
+    if id.is_empty() { return }
+    if state.health.len() >= MAX_SUBJECTS && !state.health.contains(id) { state.health = Map.new() }
+    let previous = state.health.lookup(id) ?? 500i64
+    let score = (previous * 7 + if success { 1000 } else { 0 }) / 8
+    state.health.insert(id.clone(), score)
+}
+
+/// Record only the credential actually used for this attempt. Never retain
+/// the upstream error text or mutate another request's rotating credential.
+pub fn failed(mut state: State, route: Route, status: i32, error: str, now_ms: i64) -> bool {
+    if route.byok || !live_reference(state, route.key_ref) { return false }
+    let rule = match_rule(route, status, error)
+    let code = if rule.remap > 0 { rule.remap } else { status }
+    let retry = code < 0 || code == 0 || code == 401 || code == 403 || code == 404 || code == 408 ||
+                code == 409 || code == 425 || code == 429 || code >= 500
+    let channel = channel_ref(route.provider, route.requested)
+    if retry || rule.duration != 0 {
+        health_update(mut state, channel, false)
+        health_update(mut state, route.key_ref, false)
+    }
+    if !route.key_ref.is_empty() && (rule.duration > 0 || rule.duration == -1) {
+        let until = if rule.duration == -1 { -1i64 } else { now_ms + std.num.min(rule.duration, 31_536_000) * 1000 }
+        state.pauses.insert(route.key_ref.clone(), Pause { since: now_ms, until, status })
+    }
+    if retry && route.channel_cooldown > 0 && route.final_key {
+        state.pauses.insert(channel, Pause { since: now_ms, until: now_ms + route.channel_cooldown, status })
+    }
+    route.retry && (rule.retry ?? retry)
+}
+
+/// Only the authenticated admin endpoint may request this view. BYOK
+/// credentials are never pooled and cannot appear here.
+pub fn key_status(state: State, config: str, now_ms: i64) -> str {
+    let output: Vec<zoaholic.json.Field> = []
+    for ch in inventory(config).channels {
+        let disabled: Vec<str> = []
+        for key in ch.secrets {
+            let id = key_reference(ch.pool, key)
+            if !in_cooldown(state, id, now_ms) { continue }
+            let .Some(entry) = state.pauses.lookup(id) else { continue }
+            let remaining = if entry.until < 0 { -1i64 } else { (entry.until - now_ms) / 1000 }
+            let duration = if entry.until < 0 { 0i64 } else { (entry.until - entry.since) / 1000 }
+            let reason = zoaholic.json.quote("status=${entry.status}")
+            disabled.push("{\"key\":${zoaholic.json.quote(key)},\"remaining_seconds\":$remaining,\"duration\":$duration,\"reason\":$reason}")
+        }
+        if !disabled.is_empty() {
+            let value = "{\"auto_disabled\":${zoaholic.json.array(disabled)},\"cooling\":[]}"
+            output.push(zoaholic.json.Field { key: ch.name.clone(), value })
+        }
+    }
+    zoaholic.json.object(output)
+}
+
+pub fn re_enable(mut state: State, config: str, provider: str, key: str) -> bool {
+    if key.is_empty() { return false }
+    for ch in inventory(config).channels {
+        if ch.name == provider && ch.secrets.contains(key) {
+            let _ = state.pauses.remove(key_reference(ch.pool, key))
+            return true
+        }
+    }
+    false
+}

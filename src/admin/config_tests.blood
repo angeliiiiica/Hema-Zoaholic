@@ -1,0 +1,106 @@
+namespace zoaholic.admin
+
+priv const CONTROL_FIXTURE: str = r#"{"providers":[{"provider":"first","api":"fixture-upstream","model":["one"]},{"provider":"second","model":["two"]}],"api_keys":[{"api":"fixture-root","role":"admin","id":"root","model":["one"]},{"api":"fixture-leaf","id":"child","parent_id":"root"}],"preferences":{"unrelated":1,"key_to_delete":true}}"#
+
+test "configuration preserves identity, inherited views and explicit policies" {
+    let patch = r#"{"api_keys":[{"api":"fixture-root","role":"admin","model":["two"]},{"api":"fixture-leaf","parent_id":"root"}],"preferences":{"key_to_delete":null,"keepalive_interval":0}}"#
+    let saved = update_config(patch, CONTROL_FIXTURE)
+    assert saved.status == 200
+    let keys = zoaholic.json.items(zoaholic.json.get(saved.config, "api_keys"))
+    assert keys.len() == 2
+    assert zoaholic.json.text(keys[0], "id") == "root"
+    assert zoaholic.json.text(keys[1], "id") == "child"
+    assert zoaholic.json.get(keys[1], "model").is_empty()
+    let prefs = zoaholic.json.get(saved.config, "preferences")
+    assert zoaholic.json.get(prefs, "unrelated") == "1"
+    assert zoaholic.json.get(prefs, "key_to_delete").is_empty()
+    assert zoaholic.json.get(prefs, "keepalive_interval") == "0"
+    let view_data = config_view(saved.config)
+    let effective = zoaholic.json.get(view_data.body, "effective_keys")
+    assert !effective.contains("fixture-")
+    let child = zoaholic.json.get(effective, "child")
+    assert zoaholic.json.get(child, "model") == r#"["two"]"#
+    assert zoaholic.json.get(child, "role").is_empty()
+}
+
+test "invalid hierarchy and malformed preferences produce no candidate" {
+    let invalid: Vec<str> = [
+        r#"{"providers":[],"api_keys":[{"api":"fixture-root","id":"other"}]}"#,
+        r#"{"api_keys":[{"api":"fixture-root","id":"root","parent_id":"child"},{"api":"fixture-leaf","id":"child","parent_id":"root"}]}"#,
+        r#"{"api_keys":[],"replace_all":true}"#,
+        r#"{"providers":{}}"#,
+        r#"{"api_keys":[{"api":"a"},{"api":"a"}]}"#,
+        r#"{"providers":[{"provider":"a","preferences":{"model_timeout":0}}]}"#,
+        r#"{"preferences":{"keepalive_interval":0.5}}"#,
+        r#"{"preferences":{"model_timeout":{"One":30,"one":90}}}"#,
+        r#"{"preferences":{"model_timeout":{"one":null}}}"#,
+        r#"{"preferences":{},"preferences":{"model_timeout":1}}"#
+    ]
+    for patch in invalid {
+        let rejected = update_config(patch, CONTROL_FIXTURE)
+        assert rejected.status == 400
+        assert rejected.config.is_empty()
+    }
+}
+
+test "provider edits only replace the target and preserve omitted credentials" {
+    let route = "/v1/providers/first"
+    let req1 = Request { method: "POST", path: "/v1/providers", body: r#"{"provider":"third","api":"fixture-extra","_temporary":true}"#, config: CONTROL_FIXTURE, ..blank_request() }
+    let created = provider_route(req1)
+    assert created.status == 201
+    assert !created.config.contains("_temporary")
+    let req2 = Request { method: "POST", path: "/v1/providers", body: r#"{"provider":"third"}"#, config: created.config, ..blank_request() }
+    assert provider_route(req2).status == 409
+    let req3 = Request { method: "PUT", path: route, body: r#"{"provider":"renamed","api":null}"#, config: created.config, ..blank_request() }
+    let renamed = provider_route(req3)
+    assert renamed.status == 200
+    let req4 = Request { path: route, config: renamed.config, ..blank_request() }
+    assert provider_route(req4).status == 404
+    let req5 = Request { path: "/v1/providers/renamed", config: renamed.config, ..blank_request() }
+    let fetched = provider_route(req5)
+    let row = zoaholic.json.get(fetched.body, "provider")
+    assert zoaholic.json.text(row, "api") == "fixture-upstream"
+    assert zoaholic.json.get(row, "model") == r#"["one"]"#
+    let req6 = Request { method: "PUT", path: "/v1/providers/second", body: r#"{"provider":"third"}"#, config: renamed.config, ..blank_request() }
+    assert provider_route(req6).status == 409
+    let req7 = Request { method: "DELETE", path: "/v1/providers/second", config: renamed.config, ..blank_request() }
+    let deleted = provider_route(req7)
+    assert deleted.status == 200
+    assert !deleted.config.contains("second")
+    assert deleted.config.contains("third")
+    assert deleted.config.contains("renamed")
+}
+
+test "provider partial update protects large configurations from accidental shrink" {
+    let large = r#"{"providers":[{"provider":"one","api":"fixture","model":["m"]},{"provider":"two"},{"provider":"three"},{"provider":"four"},{"provider":"five"},{"provider":"six"}],"api_keys":[{"api":"sample"}]}"#
+    let patched = update_config(r#"{"providers":[{"provider":"one","enabled":false},{"provider":"more"}]}"#, large)
+    assert patched.status == 200
+    let providers = zoaholic.json.items(zoaholic.json.get(patched.config, "providers"))
+    assert providers.len() == 7
+    assert zoaholic.json.text(providers[0], "api") == "fixture"
+    assert !zoaholic.json.flag(providers[0], "enabled", true)
+    assert update_config(r#"{"providers":[]}"#, large).status == 400
+    assert update_config(r#"{"providers":[],"replace_all":true}"#, large).status == 200
+}
+
+test "configuration reports operator timeout overrides without changing stored preferences" {
+    let defaults = zoaholic.routing.Timeouts { model_timeout: 42, stream_header_timeout: 5, keepalive_interval: 0 }
+    let reply = config_view(CONTROL_FIXTURE, defaults)
+    let exposed = zoaholic.json.get(reply.body, "timeout_defaults")
+    assert zoaholic.json.integer(exposed, "model_timeout", -1) == 42
+    assert zoaholic.json.integer(exposed, "stream_header_timeout", -1) == 5
+    assert zoaholic.json.integer(exposed, "keepalive_interval", -1) == 0
+    assert !zoaholic.json.get(reply.body, "api_config").contains("timeout")
+}
+
+test "ordinary channel edits preserve separate AWS credentials only for the original endpoint and key" {
+    let prior = r#"{"provider":"cloud","engine":"aws","aws_access_key":"sample-id","aws_secret_key":"sample-private","aws_session_token":"sample-session"}"#
+    let edited = r#"{"provider":"cloud","engine":"aws","api":"","preferences":{"aws_region":"us-west-2"}}"#
+    let same = replace_provider(prior, edited)
+    assert zoaholic.json.text(same, "aws_secret_key") == "sample-private"
+    assert zoaholic.json.text(same, "aws_session_token") == "sample-session"
+    for changed in [r#"{"base_url":"https://other.invalid"}"#, r#"{"api":"new:pair"}"#, r#"{"engine":"openai"}"#] {
+        let next = replace_provider(prior, zoaholic.json.merge(edited, changed))
+        assert !next.contains("sample-")
+    }
+}

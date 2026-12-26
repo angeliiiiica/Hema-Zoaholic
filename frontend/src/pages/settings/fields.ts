@@ -1,5 +1,19 @@
 export type PriceRow = { prefix: string; input: string; output: string; cached: string };
 
+export function validRetentionZone(value?: string) {
+  return value === undefined || value === '' || value === 'UTC' ||
+    (typeof value === 'string' && /^[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00)$/.test(value));
+}
+
+export function validRetentionClock(value?: string) {
+  return value === undefined || (typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value));
+}
+
+export function retentionNotice(rows: number) {
+  return rows === 0 ? '服务端已关闭新增请求日志。'
+    : `最多保留最近 ${rows.toLocaleString('zh-CN')} 条请求日志。达到上限后，写入新记录会移除最早的记录。`;
+}
+
 export function readPrices(prices?: Record<string, string> | null): PriceRow[] {
   return Object.entries(prices ?? {}).map(([prefix, value]) => {
     const [input = '', output = '', cached = ''] = String(value).split(',').map(part => part.trim());

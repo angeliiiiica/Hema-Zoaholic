@@ -1,0 +1,255 @@
+namespace zoaholic.routing
+
+/// A channel opts into plugins. The installation-wide disabled list always
+/// wins, including when the channel contains key=value plugin parameters.
+pub fn plugin_options(local: str, global: str, name: str) -> Option<str> {
+    if texts(zoaholic.json.get(global, "disabled_plugins")).contains(name) ||
+        texts(zoaholic.json.get(local, "disabled_plugins")).contains(name) { return .None }
+    for raw in single_or_array(zoaholic.json.get(local, "enabled_plugins")) {
+        if is_object(raw) {
+            if zoaholic.json.text(raw, "name") != name && zoaholic.json.text(raw, "plugin") != name { continue }
+            if !enabled(raw) { return .None }
+            let options = zoaholic.json.get(raw, "options")
+            if options.starts_with("\"") { return .Some(zoaholic.json.unquote(options)) }
+            return .Some(options)
+        }
+        let item = zoaholic.json.unquote(raw).trim()
+        if item == name { return .Some("") }
+        if (try item.split_once(":")).ok() is .Some(parts) && parts.before == name {
+            for piece in parts.after.split(",") {
+                if (try piece.split_once("=")).ok() is .Some(kv) && lower(kv.before) == "enabled" &&
+                    !bool_text(lower(kv.after)) { return .None }
+            }
+            return .Some(parts.after.clone())
+        }
+    }
+    .None
+}
+
+priv fn option_keys(requested: str, upstream: str) -> Vec<str> {
+    let keys: Vec<str> = ["all", "*"]
+    if !requested.is_empty() && !keys.contains(requested) { keys.push(requested.clone()) }
+    if !upstream.is_empty() && !keys.contains(upstream) { keys.push(upstream.clone()) }
+    keys
+}
+
+priv fn configured_stream(prefs: str, global: str, req: Request, upstream: str) -> bool {
+    let mode = lower(zoaholic.json.text(prefs, "stream_mode"))
+    if mode == "force_non_stream" { return false }
+    if mode == "force_stream" || plugin_options(prefs, global, "force_stream").is_some() { return true }
+    let spec = zoaholic.json.get(prefs, "post_body_parameter_overrides")
+    let result = req.stream
+    for key in option_keys(req.model, upstream) {
+        result = zoaholic.json.flag(zoaholic.json.get(spec, key), "stream", result)
+    }
+    zoaholic.json.flag(spec, "stream", result)
+}
+
+priv fn canonical_field(key: str, engine: str) -> str {
+    if engine == "gemini" || engine == "gemini-cli" || engine == "antigravity" {
+        if key == "generation_config" || key == "generate_config" { return "generationConfig" }
+        if key == "safety_settings" || key == "safety" || key == "safty" { return "safetySettings" }
+        if key == "system_instruction" { return "systemInstruction" }
+        if key == "toolConfig" { return "tool_config" }
+    }
+    if engine == "vertex-gemini" {
+        if key == "generationConfig" || key == "generate_config" { return "generation_config" }
+        if key == "safetySettings" || key == "safety" || key == "safty" { return "safety_settings" }
+        if key == "systemInstruction" { return "system_instruction" }
+        if key == "toolConfig" { return "tool_config" }
+    }
+    key.clone()
+}
+
+priv fn append_arrays(left: str, right: str) -> str {
+    let out = zoaholic.json.items(left)
+    for item in zoaholic.json.items(right) { out.push(item.clone()) }
+    zoaholic.json.array(out)
+}
+
+priv fn merge_override(target: str, spec: str, engine: str, depth: u64) -> str {
+    if depth > 128 || !is_object(spec) { return target.clone() }
+    let out = target.clone()
+    for field in zoaholic.json.fields(spec) {
+        let append = field.key.starts_with("+")
+        let key = field.key.strip_prefix("+") ?? field.key.clone()
+        if depth == 0 { key = canonical_field(key, engine) }
+        if key.is_empty() { continue }
+        let prior = zoaholic.json.get(out, key)
+        let value = if append && is_array(field.value) && is_array(prior) {
+            append_arrays(prior, field.value)
+        } else if field.value == "null" { "" }
+        else if is_object(prior) && is_object(field.value) {
+            merge_override(prior, field.value, engine, depth + 1)
+        } else { field.value.clone() }
+        out = zoaholic.json.set(out, key, value)
+    }
+    out
+}
+
+priv fn patch_body(body: str, specs: str, route: Route) -> str {
+    if !is_object(specs) { return body.clone() }
+    let out = body.clone()
+    let keys = option_keys(route.requested, route.model)
+    for key in keys {
+        let item = zoaholic.json.get(specs, key)
+        if is_object(item) { out = merge_override(out, item, route.engine, 0) }
+    }
+    let flat: Vec<zoaholic.json.Field> = []
+    for field in zoaholic.json.fields(specs) {
+        if !keys.contains(field.key) && !field.key.contains("-") && !field.key.contains(" ") {
+            flat.push(field.clone())
+        }
+    }
+    if flat.is_empty() { return out }
+    merge_override(out, zoaholic.json.object(flat), route.engine, 0)
+}
+
+priv fn prepend_text(raw: str, text: str) -> str {
+    let prior = zoaholic.json.unquote(raw)
+    if prior.is_empty() { return zoaholic.json.quote(text) }
+    zoaholic.json.quote("$text\n\n$prior")
+}
+
+priv fn prepend_blocks(raw: str, prompt: str, gemini: bool) -> str {
+    if !is_array(raw) && !gemini { return prepend_text(raw, prompt) }
+    let entry = if gemini { "{}" } else { r#"{"type":"text"}"# }
+    let first = zoaholic.json.set(entry, "text", zoaholic.json.quote(prompt))
+    append_arrays(zoaholic.json.array([first]), raw)
+}
+
+priv fn system_prompt(body: str, dialect: str, prompt: str) -> str {
+    if prompt.is_empty() || dialect == "passthrough" { return body.clone() }
+    if dialect == "claude" {
+        return zoaholic.json.set(body, "system", prepend_blocks(zoaholic.json.get(body, "system"), prompt, false))
+    }
+    if dialect == "responses" {
+        return zoaholic.json.set(body, "instructions", prepend_text(zoaholic.json.get(body, "instructions"), prompt))
+    }
+    if dialect == "gemini" {
+        let key = if !zoaholic.json.get(body, "system_instruction").is_empty() { "system_instruction" } else { "systemInstruction" }
+        let instructions = zoaholic.json.get(body, key)
+        let parts = prepend_blocks(zoaholic.json.get(instructions, "parts"), prompt, true)
+        return zoaholic.json.set(body, key, zoaholic.json.set(instructions, "parts", parts))
+    }
+    let messages = zoaholic.json.items(zoaholic.json.get(body, "messages"))
+    for i in 0..messages.len() {
+        if zoaholic.json.text(messages[i], "role") == "system" {
+            let content = prepend_blocks(zoaholic.json.get(messages[i], "content"), prompt, false)
+            messages[i] = zoaholic.json.set(messages[i], "content", content)
+            return zoaholic.json.set(body, "messages", zoaholic.json.array(messages))
+        }
+    }
+    let first = zoaholic.json.set(r#"{"role":"system"}"#, "content", zoaholic.json.quote(prompt))
+    let combined: Vec<str> = [first]
+    for item in messages { combined.push(item.clone()) }
+    zoaholic.json.set(body, "messages", zoaholic.json.array(combined))
+}
+
+priv struct Filter {
+    priv enabled: bool = true
+    priv defaults: bool = true
+    priv inclusive: bool = false
+    priv allow: Vec<str> = []
+    priv deny: Vec<str> = []
+}
+
+priv fn add_filter(mut f: Filter, raw: str) {
+    if is_array(raw) {
+        for item in texts(raw) { f.deny.push(item.clone()) }
+        return
+    }
+    if !is_object(raw) { return }
+    if !enabled(raw) { f.enabled = false }
+    f.defaults = zoaholic.json.flag(raw, "use_defaults", f.defaults)
+    if !zoaholic.json.get(raw, "mode").is_empty() {
+        f.inclusive = lower(zoaholic.json.text(raw, "mode")) == "allow"
+    }
+    for item in list_values(zoaholic.json.get(raw, "allow")) { f.allow.push(item.clone()) }
+    for item in list_values(zoaholic.json.get(raw, "deny")) { f.deny.push(item.clone()) }
+}
+
+priv fn add_options(mut f: Filter, text: str) {
+    let field = ""
+    for piece in text.split(",") {
+        let value = piece.trim()
+        if (try piece.split_once("=")).ok() is .Some(parts) {
+            field = lower(parts.before)
+            value = parts.after.trim()
+        }
+        if field == "mode" { f.inclusive = lower(value) == "allow" }
+        if field == "use_defaults" { f.defaults = bool_text(lower(value)) }
+        if field == "deny" || field == "allow" {
+            for line in value.lines() {
+                if !line.trim().is_empty() {
+                    if field == "deny" { f.deny.push(line.trim()) }
+                    else { f.allow.push(line.trim()) }
+                }
+            }
+        }
+    }
+}
+
+priv fn remove_path(obj: str, path: str, depth: u64) -> str {
+    if depth >= 32 || path.is_empty() || !is_object(obj) { return obj.clone() }
+    let pair = path.split_once(".") ?? return zoaholic.json.remove(obj, path)
+    let child = zoaholic.json.get(obj, pair.before)
+    if !is_object(child) { return obj.clone() }
+    zoaholic.json.set(obj, pair.before, remove_path(child, pair.after, depth + 1))
+}
+
+priv fn filter_body(body: str, route: Route) -> str {
+    let .Some(options) = route.filter_options else { return body.clone() }
+    let cfg = zoaholic.json.get(route.preferences, "post_body_parameter_filter")
+    let filter = Filter {}
+    add_filter(mut filter, cfg)
+    for key in option_keys(route.requested, route.model) { add_filter(mut filter, zoaholic.json.get(cfg, key)) }
+    if is_object(options) { add_filter(mut filter, options) }
+    else { add_options(mut filter, options) }
+    if !filter.enabled { return body.clone() }
+    if filter.defaults && (route.engine == "openai" || route.engine == "openrouter" || route.engine == "azure") {
+        for key in ["thinking", "include_usage", "chat_template_kwargs", "min_p", "top_k"] { filter.deny.push(key.clone()) }
+    }
+    let required: Vec<str> = ["model", "messages", "contents", "input", "instructions", "stream", "prompt", "file"]
+    if filter.inclusive {
+        let kept: Vec<zoaholic.json.Field> = []
+        for field in zoaholic.json.fields(body) {
+            if required.contains(field.key) || filter.allow.contains(field.key) { kept.push(field.clone()) }
+        }
+        return zoaholic.json.object(kept)
+    }
+    let out = body.clone()
+    for path in filter.deny {
+        if !required.contains(path) { out = remove_path(out, path, 0) }
+    }
+    out
+}
+
+/// Apply trusted channel settings after request conversion. Pin the model and
+/// stream flag to the authorized route so settings cannot change the target
+/// or disagree with the response parser.
+pub fn apply_overrides(route: Route, body: str) -> str {
+    if !is_object(body) { return body.clone() }
+    let prompt = zoaholic.json.text(route.preferences, "system_prompt").trim()
+    let out = system_prompt(body, route.dialect, prompt)
+    if route.dialect == "gemini" { out = normalize_google(out, route.engine) }
+    let overrides = zoaholic.json.get(route.preferences, "post_body_parameter_overrides")
+    out = patch_body(out, overrides, route)
+    if !route.tools {
+        for key in ["tools", "tool_choice", "tool_config", "toolConfig", "parallel_tool_calls"] {
+            out = zoaholic.json.remove(out, key)
+        }
+    }
+    out = filter_body(out, route)
+    if route.dialect == "gemini" {
+        out = zoaholic.json.remove(out, "model")
+        out = zoaholic.json.remove(out, "stream")
+    } else {
+        out = zoaholic.json.set(out, "model", zoaholic.json.quote(route.model))
+        if route.dialect != "passthrough" {
+            out = zoaholic.json.set(out, "stream", if route.stream { "true" } else { "false" })
+            if !route.stream { out = zoaholic.json.remove(out, "stream_options") }
+        }
+    }
+    out
+}

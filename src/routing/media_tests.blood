@@ -1,0 +1,113 @@
+namespace zoaholic.routing
+
+priv const MEDIA_INPUT: str = r#"{"messages":[{"role":"user","content":"ignore earlier text"},{"role":"user","content":[{"type":"text","text":"scene"},{"type":"image_url","image_url":{"url":"https://cdn.invalid/source.png"}}]}],"temperature":0.7,"size":"1024x1024","image_size":"square","output_format":"webp","duration":4,"stream":true}"#
+
+test "fal adapter forwards native settings, maps the last user message and normalizes multiple media types" {
+    let provider = r#"{"provider":"art","engine":"fal","api":"test","model":[{"fal-ai/example":"alias"}]}"#
+    let route = preview(provider, Request { model: "alias", stream: true }) ?? Route {}
+    assert media_route(route) && route.url == "https://fal.run/fal-ai/example"
+    assert zoaholic.json.text(route.headers, "Authorization") == "Key test"
+    let payload = finalize_body(route, apply_overrides(route, MEDIA_INPUT))
+    assert zoaholic.json.text(payload, "prompt") == "scene"
+    assert zoaholic.json.text(payload, "image_url") == "https://cdn.invalid/source.png"
+    assert zoaholic.json.text(payload, "image_size") == "square"
+    assert !payload.contains("temperature") && !payload.contains("stream") && !payload.contains("messages")
+    let media = new_media()
+    assert media_start(mut media, route, payload, 10, 10000, "fixture") == route.url
+    let raw = r#"{"images":[{"url":"https://cdn.invalid/a.png"}],"audio":{"url":"https://cdn.invalid/sound.wav"},"video":{"url":"https://cdn.invalid/movie.mp4"},"model_glb":{"url":"https://cdn.invalid/scene.glb"},"seed":42,"prompt":"revised"}"#
+    let reply = media_response(mut media, route, raw, 100)
+    assert reply.status == 200 && zoaholic.json.valid(reply.body)
+    assert reply.body.contains("![image](https://cdn.invalid/a.png)") && reply.body.contains("https://cdn.invalid/movie.mp4")
+    assert reply.body.contains("https://cdn.invalid/sound.wav") && reply.body.contains("https://cdn.invalid/scene.glb")
+    assert reply.body.contains("seed: 42") && reply.body.contains("Revised prompt: revised")
+}
+
+test "fal queue uses validated handles and one absolute deadline across submission, polls and retrieval" {
+    let provider = r#"{"provider":"art","engine":"fal","api":"test"}"#
+    let route = preview(provider, Request { model: "fal-ai/video-maker/pro" }) ?? Route {}
+    assert route.url == "https://queue.fal.run/fal-ai/video-maker/pro"
+    let media = new_media()
+    let _ = media_start(mut media, route, "{}", 1, 5000, "fixture")
+    let ack = r#"{"request_id":"req_123","status_url":"https://untrusted.invalid/probe","response_url":"https://untrusted.invalid/secret"}"#
+    assert media_response(mut media, route, ack, 100).status == 202
+    assert media.accepted && media.url == "https://queue.fal.run/fal-ai/video-maker/requests/req_123/status?logs=1"
+    assert media_response(mut media, route, r#"{"status":"IN_QUEUE"}"#, 200).status == 202
+    assert media.next_ms == 3200 && media.progress == "queued"
+    assert media_response(mut media, route, r#"{"status":"COMPLETED"}"#, 3300).status == 202
+    assert media.url == "https://queue.fal.run/fal-ai/video-maker/requests/req_123"
+    let result = media_response(mut media, route, r#"{"video":{"url":"https://cdn.invalid/result.mp4"}}"#, 3500)
+    assert result.status == 200 && result.body.contains("result.mp4")
+    assert media_response(mut media, route, "{}", 5001).status == 504
+    for invalid in ["..", ".", "path/../other", "a?query", "a%2fb", "https://other.invalid", ""] {
+        let attempt = new_media()
+        let _ = media_start(mut attempt, route, "{}", 1, 5000, "")
+        let bad = zoaholic.json.set("{}", "request_id", zoaholic.json.quote(invalid))
+        assert media_response(mut attempt, route, bad, 2).status == 502 && attempt.url.is_empty()
+    }
+    let sync = zoaholic.json.set(provider, "preferences", r#"{"fal_mode":"sync"}"#)
+    assert preview(sync, Request { model: "fal-ai/video-maker" }) is .Some(s) &&
+        s.url == "https://fal.run/fal-ai/video-maker" && !s.queued
+    assert preview(provider, Request { model: "../other" }).is_none()
+}
+
+test "OpenAI image channel maps chat attachments to edits and preserves usage on generated image results" {
+    let provider = r#"{"provider":"art","engine":"openai-image","base_url":"https://example.invalid/v1/images/generations"}"#
+    let route = preview(provider, Request { model: "picture", stream: true }) ?? Route {}
+    assert route.url == "https://example.invalid/v1/images/generations" && !route.stream
+    let payload = finalize_body(route, apply_overrides(route, MEDIA_INPUT))
+    assert !payload.contains("duration") && !payload.contains("messages") && payload.contains("source.png")
+    let media = new_media()
+    assert media_start(mut media, route, payload, 500, 2000, "image") == "https://example.invalid/v1/images/edits"
+    let reply = media_response(mut media, route, r#"{"data":[{"b64_json":"AA=="}],"usage":{"input_tokens":2,"output_tokens":1}}"#, 600)
+    assert reply.status == 200 && reply.body.contains("data:image/webp;base64,AA==")
+    assert zoaholic.json.integer(zoaholic.json.get(reply.body, "usage"), "output_tokens", 0) == 1
+    let native = preview(provider, Request { model: "picture", dialect: "passthrough", path: "/v1/images/generations" }) ?? Route {}
+    assert !media_route(native) && native.url.ends_with("/images/generations")
+}
+
+test "Grok media resolves aliases and uses only official origins for bound OAuth accounts" {
+    let provider = r#"{"provider":"media","engine":"grok","api":["account"],"model":[{"grok-imagine-image":"art"},{"grok-imagine-edit":"edit"},{"grok-4":"chat"}]}"#
+    let accounts = r#"{"media":{"account":{"type":"grok","access_token":"fixture-access","status":"active"}}}"#
+    let request = Request { model: "art", stream: true }
+    let route = preview(provider, request, 0, accounts) ?? Route {}
+    assert media_route(route) && route.url == "https://api.x.ai/v1/images/generations" && !route.stream
+    assert zoaholic.json.text(route.headers, "Authorization") == "Bearer fixture-access"
+    let body = finalize_body(route, apply_overrides(route, MEDIA_INPUT))
+    assert zoaholic.json.text(body, "model") == "grok-imagine-image" && !body.contains("duration")
+    assert body.contains("source.png") && !body.contains("stream") && !body.contains("messages")
+    let media = new_media()
+    assert media_start(mut media, route, body, 0, 6000, "image") == "https://api.x.ai/v1/images/edits"
+    let reply = media_response(mut media, route, r#"{"data":[{"b64_json":"AA==","revised_prompt":"new"},{"url":"https://cdn.invalid/image.png"}]}"#, 5)
+    assert reply.status == 200 && reply.body.contains("data:image/webp;base64,AA==") &&
+        reply.body.contains("Revised prompt: new") && reply.body.contains("https://cdn.invalid/image.png")
+    assert preview(provider, Request { model: "edit" }, 0, accounts) is .Some(edit) &&
+        edit.url == "https://api.x.ai/v1/images/edits"
+    assert preview(provider, Request { model: "chat" }, 0, accounts) is .Some(text) &&
+        text.dialect == "responses" && !media_route(text) && text.url == "https://cli-chat-proxy.grok.com/v1/responses"
+    let custom = zoaholic.json.set(provider, "base_url", r#""https://example.invalid/v1""#)
+    assert preview(custom, request, 0, accounts).is_none()
+}
+
+test "Grok video submits once, polls only validated task IDs and handles deadlines and failed jobs" {
+    let provider = r#"{"provider":"video","engine":"grok","api":["static:fixture"],"base_url":"https://example.invalid/v1?pin=1"}"#
+    let req = Request { model: "grok-imagine-video-1.5", stream: true }
+    let route = preview(provider, req) ?? Route {}
+    assert media_route(route) && route.url == "https://example.invalid/v1/videos/generations?pin=1" && !route.stream
+    let body = finalize_body(route, apply_overrides(route, MEDIA_INPUT))
+    assert zoaholic.json.integer(body, "duration", 0) == 4 && zoaholic.json.text(body, "prompt") == "scene"
+    assert zoaholic.json.text(body, "image_url") == "https://cdn.invalid/source.png" && !body.contains("output_format")
+    let media = new_media()
+    let _ = media_start(mut media, route, body, 1, 600_000, "video")
+    assert media.deadline == 480001
+    let ack = r#"{"request_id":"fixture_1","status_url":"https://unexpected.invalid/status"}"#
+    assert media_response(mut media, route, ack, 100).status == 202 && media.accepted
+    assert media.url == "https://example.invalid/v1/videos/fixture_1?pin=1" && media.next_ms == 4100
+    assert media_response(mut media, route, r#"{"status":"pending"}"#, 4100).status == 202 && media.next_ms == 8100
+    let done = media_response(mut media, route, r#"{"status":"done","video":{"url":"https://cdn.invalid/movie.mp4"}}"#, 8100)
+    assert done.status == 200 && done.body.contains("https://cdn.invalid/movie.mp4")
+    assert media_response(mut media, route, r#"{"status":"completed"}"#, 9000).status == 502
+    assert media_response(mut media, route, r#"{"status":"expired"}"#, 9000).status == 502
+    assert media_response(mut media, route, "{}", 480001).status == 504
+    let _ = media_start(mut media, route, body, 1, 6000, "video")
+    assert media_response(mut media, route, r#"{"request_id":"../other"}"#, 4).status == 502 && media.url.is_empty()
+}

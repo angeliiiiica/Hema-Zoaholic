@@ -1,0 +1,323 @@
+namespace zoaholic.dialect
+
+priv fn joined_blocks(blocks: Vec<Block>, kind: str) -> str {
+    let text = ""
+    for b in blocks { if b.kind == kind { text.push(b.text) } }
+    text
+}
+
+priv fn has_kind(blocks: Vec<Block>, kind: str) -> bool {
+    for b in blocks { if b.kind == kind { return true } }
+    false
+}
+
+priv fn inline_media(b: Block) -> Option<str> {
+    if b.uri.starts_with("data:") {
+        if std.text.find_sub_in(b.uri, 5, b.uri.len(), ";base64,") is .Some(at) {
+            return .Some(b.uri[at + 8..b.uri.len()].clone())
+        }
+    }
+    .None
+}
+
+priv fn mime_type(b: Block) -> str {
+    if !b.mime.is_empty() { return b.mime.clone() }
+    if b.uri.starts_with("data:") {
+        if std.text.find_sub_in(b.uri, 5, b.uri.len(), ";base64,") is .Some(at) {
+            return b.uri[5..at].clone()
+        }
+    }
+    if b.kind == "image" { "image/png" } else { "application/octet-stream" }
+}
+
+priv fn file_fields(b: Block) -> Vec<(str, std.json.Value)> {
+    let fields: Vec<(str, std.json.Value)> = []
+    if !b.id.is_empty() { fields.push(("file_id", string(b.id))) }
+    else if b.uri.starts_with("data:") { fields.push(("file_data", string(b.uri))) }
+    else { fields.push(("file_url", string(b.uri))) }
+    if !b.filename.is_empty() { fields.push(("filename", string(b.filename))) }
+    fields
+}
+
+priv fn chat_media(b: Block, responses: bool) -> std.json.Value {
+    if b.kind == "image" {
+        let fields: Vec<(str, std.json.Value)> = []
+        if !b.detail.is_empty() { fields.push(("detail", string(b.detail))) }
+        if responses {
+            fields.push(("type", .Str("input_image")))
+            if b.id.is_empty() { fields.push(("image_url", string(b.uri))) }
+            else { fields.push(("file_id", string(b.id))) }
+            return obj(move fields)
+        }
+        fields.push(("url", string(b.uri)))
+        return obj([("type", .Str("image_url")), ("image_url", obj(move fields))])
+    }
+    if b.kind == "audio" || b.mime == "audio/wav" || b.mime == "audio/mpeg" || b.mime == "audio/mp3" {
+        if inline_media(b) is .Some(data) {
+            let format = if b.mime == "audio/wav" { "wav" } else { "mp3" }
+            return obj([("type", .Str("input_audio")), ("input_audio", obj([
+                ("data", .Str(data)), ("format", .Str(format)),
+            ]))])
+        }
+    }
+    let fields = file_fields(b)
+    if responses { fields.push(("type", .Str("input_file"))); return obj(move fields) }
+    obj([("type", .Str("file")), ("file", obj(move fields))])
+}
+
+priv fn signed_id(b: Block) -> str {
+    if b.signature.is_empty() || b.id.contains("__thought__") { return b.id.clone() }
+    "${b.id}__thought__${b.signature}"
+}
+
+priv fn plain_id(id: str) -> str {
+    if (try id.split_once("__thought__")).ok() is .Some(pair) { return pair.before.clone() }
+    id.clone()
+}
+
+priv fn chat_call(b: Block) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [
+        ("id", .Str(signed_id(b))), ("type", .Str("function")),
+        ("function", obj([("name", string(b.name)), ("arguments", string(b.text))])),
+    ]
+    if !b.signature.is_empty() {
+        fields.push(("extra_content", obj([("google", obj([("thoughtSignature", string(b.signature))]))])))
+    }
+    obj(move fields)
+}
+
+// Tool results become separate role=tool messages before any accompanying
+// user text. Return null if there are no remaining parts in this turn.
+priv fn chat_message(role: str, blocks: Vec<Block>) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [("role", string(role))]
+    let calls: Vec<std.json.Value> = []
+    let parts: Vec<std.json.Value> = []
+    let text = ""
+    let reasoning = ""
+    let refusal = ""
+    let sig = ""
+    let media = false
+    let count: u64 = 0
+    for b in blocks {
+        if b.kind == "result" { continue }
+        count += 1
+        if b.kind == "call" { calls.push(chat_call(b)); continue }
+        if !b.signature.is_empty() { sig = b.signature.clone() }
+        if b.kind == "thinking" { reasoning.push(b.text); continue }
+        if b.kind == "refusal" { refusal.push(b.text); continue }
+        if b.kind == "text" {
+            text.push(b.text)
+            parts.push(obj([("type", .Str("text")), ("text", string(b.text))]))
+        } else {
+            media = true
+            parts.push(chat_media(b, false))
+        }
+    }
+    if count == 0 && role != "assistant" { return .Null }
+    if media { fields.push(("content", list(move parts))) }
+    else if text.is_empty() && (!calls.is_empty() || !refusal.is_empty()) { fields.push(("content", .Null)) }
+    else { fields.push(("content", .Str(text))) }
+    if !reasoning.is_empty() { fields.push(("reasoning_content", .Str(reasoning))) }
+    if !refusal.is_empty() { fields.push(("refusal", .Str(refusal))) }
+    if !sig.is_empty() { fields.push(("thoughtSignature", .Str(sig))) }
+    if !calls.is_empty() { fields.push(("tool_calls", list(move calls))) }
+    obj(move fields)
+}
+
+priv fn chat_history(turns: Vec<Turn>) -> std.json.Value {
+    let messages: Vec<std.json.Value> = []
+    for turn in turns {
+        for b in turn.blocks {
+            if b.kind == "result" {
+                messages.push(obj([("role", .Str("tool")), ("tool_call_id", string(b.id)), ("content", string(b.text))]))
+            }
+        }
+        let message = chat_message(turn.role, turn.blocks)
+        if !message.is_null() { messages.push(message) }
+    }
+    list(move messages)
+}
+
+priv fn args_object(args: str) -> std.json.Value {
+    let parsed = parse_json(args)
+    if parsed.is_object() { parsed } else { obj([]) }
+}
+
+priv fn claude_block(b: Block) -> std.json.Value {
+    if b.kind == "thinking" {
+        let fields: Vec<(str, std.json.Value)> = [("type", .Str("thinking")), ("thinking", string(b.text))]
+        if !b.signature.is_empty() { fields.push(("signature", string(b.signature))) }
+        return obj(move fields)
+    }
+    if b.kind == "call" {
+        return obj([
+            ("type", .Str("tool_use")), ("id", .Str(plain_id(b.id))), ("name", string(b.name)),
+            ("input", args_object(b.text)),
+        ])
+    }
+    if b.kind == "result" {
+        let fields: Vec<(str, std.json.Value)> = [
+            ("type", .Str("tool_result")), ("tool_use_id", .Str(plain_id(b.id))), ("content", string(b.text)),
+        ]
+        if b.failed { fields.push(("is_error", .Bool(true))) }
+        return obj(move fields)
+    }
+    if b.kind == "image" || b.kind == "file" || b.kind == "audio" {
+        let source = if inline_media(b) is .Some(data) {
+            obj([("type", .Str("base64")), ("media_type", .Str(mime_type(b))), ("data", .Str(data))])
+        } else if !b.id.is_empty() {
+            obj([("type", .Str("file")), ("file_id", string(b.id))])
+        } else { obj([("type", .Str("url")), ("url", string(b.uri))]) }
+        let kind = if b.kind == "image" { "image" } else { "document" }
+        return obj([("type", .Str(kind)), ("source", source)])
+    }
+    obj([("type", .Str("text")), ("text", string(b.text))])
+}
+
+priv fn gemini_part(b: Block) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = []
+    if !b.signature.is_empty() { fields.push(("thoughtSignature", string(b.signature))) }
+    if b.kind == "call" {
+        fields.push(("functionCall", obj([("name", string(b.name)), ("args", args_object(b.text))])))
+    } else if b.kind == "result" {
+        let response = parse_json(b.text)
+        if !response.is_object() {
+            let key = if b.failed { "error" } else { "result" }
+            response = obj([(key, string(b.text))])
+        }
+        fields.push(("functionResponse", obj([("name", string(b.name)), ("response", response)])))
+    } else if b.kind == "file" || b.kind == "image" || b.kind == "audio" {
+        if inline_media(b) is .Some(data) {
+            fields.push(("inlineData", obj([("mimeType", .Str(mime_type(b))), ("data", .Str(data))])))
+        } else {
+            fields.push(("fileData", obj([("mimeType", .Str(mime_type(b))), ("fileUri", string(b.uri))])))
+        }
+    } else {
+        if b.kind == "thinking" { fields.push(("thought", .Bool(true))) }
+        fields.push(("text", string(b.text)))
+    }
+    obj(move fields)
+}
+
+priv fn parts_json(blocks: Vec<Block>, target: str) -> std.json.Value {
+    let parts: Vec<std.json.Value> = []
+    for b in blocks {
+        parts.push(if target == "gemini" { gemini_part(b) } else { claude_block(b) })
+    }
+    list(move parts)
+}
+
+priv fn flush_turn(mut messages: Vec<std.json.Value>, role: str, content_key: str, mut parts: Vec<std.json.Value>) {
+    if !parts.is_empty() {
+        messages.push(obj([("role", string(role)), (content_key.clone(), list(std.mem.take(mut parts)))]))
+    }
+}
+
+// Leading instructions remain privileged. Later instructions keep their
+// position instead of being hoisted past other turns.
+priv fn native_history(mut fields: Vec<(str, std.json.Value)>, turns: Vec<Turn>, target: str) {
+    let gemini = target == "gemini"
+    let system: Vec<str> = []
+    let messages: Vec<std.json.Value> = []
+    let parts: Vec<std.json.Value> = []
+    let key = if gemini { "parts" } else { "content" }
+    let previous = ""
+    let last_result = false
+    for turn in turns {
+        if previous.is_empty() && (turn.role == "system" || turn.role == "developer") {
+            system.push(joined_blocks(turn.blocks, "text"))
+            continue
+        }
+        let role = if turn.role == "assistant" {
+            if gemini { "model" } else { "assistant" }
+        } else { "user" }
+        let result = has_kind(turn.blocks, "result")
+        if role != previous || !result || !last_result {
+            flush_turn(mut messages, previous, key, mut parts)
+        }
+        previous = role.clone()
+        last_result = result
+        for b in turn.blocks {
+            // Unsigned chain-of-thought history is rejected by Anthropic.
+            if !gemini && b.kind == "thinking" && b.signature.is_empty() { continue }
+            if b.kind == "text" && b.text.is_empty() && turn.blocks.len() > 1 { continue }
+            parts.push(if gemini { gemini_part(b) } else { claude_block(b) })
+        }
+    }
+    flush_turn(mut messages, previous, key, mut parts)
+    let instruction = std.text.join(system, "\n\n")
+    if gemini {
+        if !instruction.is_empty() {
+            let text = obj([("text", .Str(instruction))])
+            fields.push(("systemInstruction", obj([("parts", list([text]))])))
+        }
+        fields.push(("contents", list(move messages)))
+    } else {
+        if !instruction.is_empty() { fields.push(("system", .Str(instruction))) }
+        fields.push(("messages", list(move messages)))
+    }
+}
+
+priv fn responses_text(text: str, role: str, refusal: bool) -> std.json.Value {
+    if refusal { return obj([("type", .Str("refusal")), ("refusal", string(text))]) }
+    if role == "assistant" {
+        return obj([("type", .Str("output_text")), ("text", string(text)), ("annotations", list([]))])
+    }
+    obj([("type", .Str("input_text")), ("text", string(text))])
+}
+
+priv fn responses_item(b: Block, role: str, id: str, status: str) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = []
+    if !id.is_empty() { fields.push(("id", string(id))) }
+    if !status.is_empty() { fields.push(("status", string(status))) }
+    if b.kind == "thinking" {
+        fields.push(("type", .Str("reasoning")))
+        let summary: Vec<std.json.Value> = []
+        if !b.text.is_empty() { summary.push(obj([("type", .Str("summary_text")), ("text", string(b.text))])) }
+        fields.push(("summary", list(move summary)))
+    } else if b.kind == "call" {
+        fields.push(("type", .Str("function_call")))
+        fields.push(("call_id", .Str(signed_id(b))))
+        fields.push(("name", string(b.name)))
+        fields.push(("arguments", string(b.text)))
+    } else if b.kind == "result" {
+        fields.push(("type", .Str("function_call_output")))
+        fields.push(("call_id", string(b.id)))
+        fields.push(("output", string(b.text)))
+    } else {
+        fields.push(("type", .Str("message")))
+        fields.push(("role", string(role)))
+        let parts: Vec<std.json.Value> = []
+        if status != "in_progress" {
+            if b.kind == "text" || b.kind == "refusal" {
+                parts.push(responses_text(b.text, role, b.kind == "refusal"))
+            } else { parts.push(chat_media(b, true)) }
+        }
+        fields.push(("content", list(move parts)))
+    }
+    obj(move fields)
+}
+
+priv fn responses_history(turns: Vec<Turn>) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for turn in turns {
+        let content: Vec<std.json.Value> = []
+        for b in turn.blocks {
+            if b.kind == "thinking" { continue }
+            if b.kind == "call" || b.kind == "result" {
+                if !content.is_empty() {
+                    items.push(obj([("type", .Str("message")), ("role", string(turn.role)), ("content", list(std.mem.take(mut content)))]))
+                }
+                items.push(responses_item(b, turn.role, "", ""))
+            } else if b.kind == "text" || b.kind == "refusal" {
+                if !b.text.is_empty() || turn.blocks.len() == 1 {
+                    content.push(responses_text(b.text, turn.role, b.kind == "refusal"))
+                }
+            } else { content.push(chat_media(b, true)) }
+        }
+        if !content.is_empty() {
+            items.push(obj([("type", .Str("message")), ("role", string(turn.role)), ("content", list(move content))]))
+        }
+    }
+    list(move items)
+}

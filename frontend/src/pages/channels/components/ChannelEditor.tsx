@@ -12,6 +12,7 @@ import { PlaneSelect } from '../../../components/PlaneSelect';
 import { TimeoutSettings } from '../../../components/TimeoutSettings';
 import { ProviderLogo } from '../../../components/ProviderLogos';
 import { apiFetch } from '../../../lib/api';
+import { canImportRefresh, parseAccountJson, refreshHelp, useServerCapabilities } from '../../../lib/serverCapabilities';
 import { hasInvalidKeyRules } from '../../../lib/keyRules';
 import { createApiKeyClientId } from '../../../lib/apiKeyClientId';
 import { toastWarning } from '../../../components/Toast';
@@ -40,6 +41,7 @@ export function ChannelEditor({ state }: ChannelEditorProps) {
 }
 
 function EditorSession({ state }: ChannelEditorProps) {
+  const features = useServerCapabilities();
   const {
     setIsModalOpen, originalIndex, formData, setFormData, editingSubChannel, setEditingSubChannel, isOAuthOverlayOpen,
     initialEditorTab, draftChildIndex, openDraftChild, cancelDraftChild, showPluginSheet, setShowPluginSheet,
@@ -204,7 +206,12 @@ function EditorSession({ state }: ChannelEditorProps) {
           <EngineSelect types={channelTypes} value={formData.engine} onChange={val => {
             const type = channelTypes.find(t => t.id === val);
             updateFormData('engine', val);
-            if (type?.default_base_url && !formData.base_url) updateFormData('base_url', type.default_base_url);
+            if (val !== formData.engine && formData.auth_mode) updateFormData('auth_mode', undefined);
+            if (val === 'aws' && type?.preference_toggles?.some(t => t.key === 'aws_region')) {
+              updateFormData('base_url', '');
+            } else if (type?.default_base_url && (!formData.base_url || (type.is_oauth && features.oauth_json_import))) {
+              updateFormData('base_url', type.default_base_url);
+            }
             if (type?.default_token_url && !formData.token_url) updateFormData('token_url', type.default_token_url);
           }} />
         </label>
@@ -214,7 +221,13 @@ function EditorSession({ state }: ChannelEditorProps) {
             <UiSlot engine={formData.engine} slot="base_url_hint" data={null} element="div" className="text-xs text-muted-foreground mt-1" enabledPlugins={formData.preferences.enabled_plugins || []} />
           )}
         </div>
-        {isOAuthEngine && <div className="ce-wide">
+        {isOAuthEngine && features.oauth_json_import && <p className="ce-wide text-xs text-muted-foreground">
+          已导入的 OAuth 账号仅连接官方服务。{refreshHelp(features, formData.engine)}
+        </p>}
+        {formData.engine === 'aws' && features.oauth_json_import && <p className="ce-wide text-xs text-muted-foreground">
+          Bedrock 密钥请填写访问密钥 ID 和秘密访问密钥，中间用半角冒号分隔。在高级设置指定 AWS 区域时，请留空 API 地址。
+        </p>}
+        {isOAuthEngine && !features.oauth_json_import && <div className="ce-wide">
           <label>Token URL<input value={formData.token_url || ''} onChange={e => updateFormData('token_url', e.target.value)}
             placeholder={state.selectedChannelType?.default_token_url || '留空使用默认地址'} /></label>
           {hasUiSlot(formData.engine, 'token_url_hint', formData.preferences.enabled_plugins) && (
@@ -277,7 +290,7 @@ function EditorSession({ state }: ChannelEditorProps) {
           </span>
           <div className="flex items-center gap-2 text-xs">
             <button onClick={appendKey} aria-label="添加密钥" className="text-primary hover:text-primary/80 flex items-center gap-1"><Plus className="w-3 h-3" /><span>添加密钥</span></button>
-            <button
+            {(!isOAuthEngine || features.oauth_quota !== false) && <button
               onClick={() => queryAllBalances()}
               disabled={balanceLoading}
               className="text-emerald-600 dark:text-emerald-400 hover:text-emerald-700 dark:hover:text-emerald-300 flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
@@ -306,7 +319,7 @@ function EditorSession({ state }: ChannelEditorProps) {
                 }
                 return '余额';
               })()}
-            </button>
+            </button>}
             <button
               onClick={() => openKeyTestDialog(null)}
               disabled={formData.api_keys.length === 0}
@@ -488,12 +501,12 @@ function EditorSession({ state }: ChannelEditorProps) {
             </div>
             <div className="flex gap-1 border-b border-border pb-2">
               <button type="button" onClick={() => { setBatchImportMode('json'); setBatchImportResult(null); setBatchImportError(''); }} className={`px-2.5 py-1 rounded text-xs font-medium transition-colors ${batchImportMode === 'json' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground hover:bg-muted'}`}>CPA / sub2api</button>
-              <button type="button" onClick={() => { setBatchImportMode('refresh_tokens'); setBatchImportResult(null); setBatchImportError(''); }} className={`px-2.5 py-1 rounded text-xs font-medium transition-colors ${batchImportMode === 'refresh_tokens' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground hover:bg-muted'}`}>Refresh Token 列表</button>
+              {canImportRefresh(features, formData.engine) && <button type="button" onClick={() => { setBatchImportMode('refresh_tokens'); setBatchImportResult(null); setBatchImportError(''); }} className={`px-2.5 py-1 rounded text-xs font-medium transition-colors ${batchImportMode === 'refresh_tokens' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground hover:bg-muted'}`}>Refresh Token 列表</button>}
             </div>
             {batchImportMode === 'json' && <p className="text-xs text-muted-foreground">支持 sub2api 导出 JSON（含 accounts 数组）、CPA 单文件、CPA 多文件数组。也可上传 .json 或 .zip 文件。</p>}
             {batchImportMode === 'refresh_tokens' && (
               <>
-                <p className="text-xs text-muted-foreground">每行一个 refresh_token，导入时自动刷新验证。</p>
+                <p className="text-xs text-muted-foreground">每行一个 refresh_token。{features.oauth_json_import ? refreshHelp(features, formData.engine) : '导入时自动刷新验证。'}</p>
                 <textarea
                   value={batchJsonText}
                   onChange={e => { setBatchJsonText(e.target.value); setBatchImportResult(null); setBatchImportError(''); }}
@@ -502,7 +515,7 @@ function EditorSession({ state }: ChannelEditorProps) {
                 />
                 {batchJsonText.trim() && (() => {
                   const lines = batchJsonText.split('\n').map(s => s.trim()).filter(Boolean);
-                  return <p className="text-xs text-emerald-600">共 {lines.length} 个 refresh_token，导入时逐个刷新验证</p>;
+                  return <p className="text-xs text-emerald-600">共 {lines.length} 个 refresh_token</p>;
                 })()}
               </>
             )}
@@ -624,7 +637,7 @@ function EditorSession({ state }: ChannelEditorProps) {
                       data = batchJsonText.split('\n').map(s => s.trim()).filter(Boolean);
                       if (data.length === 0) { setBatchImportError('请输入至少一个 refresh_token'); setBatchImportLoading(false); return; }
                     } else {
-                      data = JSON.parse(batchJsonText);
+                      data = features.oauth_service_accounts === false ? parseAccountJson(batchJsonText) : JSON.parse(batchJsonText);
                     }
                     const res = await apiFetch('/v1/oauth/batch_import', {
                       method: 'POST',
@@ -780,13 +793,13 @@ function EditorSession({ state }: ChannelEditorProps) {
             >
               <RefreshCw className="w-3 h-3" /> 同步 OAuth 账号
             </button>
-            <button
+            {features.oauth_export !== false && <button
               type="button"
               onClick={exportOAuthCredentials}
               className="text-xs text-amber-600 dark:text-amber-400 hover:text-amber-700 dark:hover:text-amber-300 flex items-center gap-1"
             >
               <Download className="w-3 h-3" /> 导出全部凭证
-            </button>
+            </button>}
           </div>
         )}
       </section>}
@@ -794,7 +807,8 @@ function EditorSession({ state }: ChannelEditorProps) {
     </div>
   );
   const models = <ChannelModels value={formData} input={modelInput} onInput={setModelInput} fetching={fetchingModels}
-    onChange={next => setFormData(prev => prev && ({ ...prev, ...next }))} onFetch={() => openFetchModelsDialog()} />;
+    onChange={next => setFormData(prev => prev && ({ ...prev, ...next }))}
+    onFetch={state.selectedChannelType?.has_models_adapter === false ? undefined : () => openFetchModelsDialog()} />;
   const routing = (
     <div className="ce-routing">
       <div className="ce-fields">
@@ -825,7 +839,12 @@ function EditorSession({ state }: ChannelEditorProps) {
         <div className="ce-stream flex gap-3 items-end">
           <div className="flex-1 min-w-0">
             <label className="text-sm font-medium text-foreground mb-1.5 block">代理地址</label>
-            <input type="text" value={formData.preferences.proxy || ''} onChange={e => updatePreference('proxy', e.target.value)} placeholder="http://127.0.0.1:7890 或 http://{key}:x@127.0.0.1:10821" className="w-full bg-background border border-border px-3 py-2 rounded-lg text-sm text-foreground" />
+            <input type="text" value={formData.preferences.proxy || ''} onChange={e => updatePreference('proxy', e.target.value)}
+              placeholder={features.proxy_key_template === false ? 'http://127.0.0.1:7890' : '代理地址，支持 {key} 占位符'}
+              className="w-full bg-background border border-border px-3 py-2 rounded-lg text-sm text-foreground" />
+            {features.proxy_key_template === false && <small className="text-xs text-muted-foreground">
+              {isOAuthEngine ? 'OAuth 账号直连官方服务。' : '不支持 {key} 占位符。通过代理测试需服务端允许私网访问。'}
+            </small>}
           </div>
           {/* 流式模式三段式 switch — 紧凑版 */}
           <div className="shrink-0">
@@ -946,7 +965,7 @@ function EditorSession({ state }: ChannelEditorProps) {
                         value={inputPrice}
                         onChange={e => {
                           const entries = Object.entries(formData.preferences.model_price || {});
-                          entries[idx] = [prefix, `${e.target.value},${outputPrice}`];
+                          entries[idx] = [prefix, [e.target.value, outputPrice, ...parts.slice(2)].join(',')];
                           updatePreference('model_price', Object.fromEntries(entries));
                         }}
                         placeholder="0.3"
@@ -957,7 +976,7 @@ function EditorSession({ state }: ChannelEditorProps) {
                         value={outputPrice}
                         onChange={e => {
                           const entries = Object.entries(formData.preferences.model_price || {});
-                          entries[idx] = [prefix, `${inputPrice},${e.target.value}`];
+                          entries[idx] = [prefix, [inputPrice, e.target.value, ...parts.slice(2)].join(',')];
                           updatePreference('model_price', Object.fromEntries(entries));
                         }}
                         placeholder="1.0"

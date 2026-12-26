@@ -1,0 +1,137 @@
+namespace zoaholic.routing
+
+priv const LOCAL_CONFIG: str = r#"{"api_keys":[{"id":"outer","api":"visitor","model":["sk-middle/*"]},{"id":"middle","api":"sk-middle","model":["zk-final/public"]},{"id":"inner","api":"zk-final","role":"admin","model":["allowed/*"]}],"providers":[{"provider":"allowed","model":[{"upstream":"public"},"hidden"],"api":["remote-A","remote-B"]},{"provider":"other","model":["public"],"api":"wrong"}]}"#
+
+test "configured local model references stay inside routing and preserve the original caller" {
+    assert validate(LOCAL_CONFIG).is_empty()
+    let state = new_state()
+    let access = authenticate(LOCAL_CONFIG, "visitor", "192.0.2.1")
+    let report = models(LOCAL_CONFIG, access, "chat")
+    assert report.contains("public") && !report.contains("hidden") && !report.contains("upstream")
+    assert !report.contains("sk-middle") && !report.contains("zk-final")
+    let probe = Request { model: "public", allow_delegation: false }
+    assert plan(mut state, LOCAL_CONFIG, access, probe, 1).routes.is_empty()
+    let result = plan(mut state, LOCAL_CONFIG, access, Request { model: "public" }, 1)
+    assert result.status == 200 && result.routes.len() == 2
+    let assigned = billing_access(result, move access)
+    assert !assigned.admin && assigned.key_id == "outer" && assigned.chain.len() == 1 && assigned.ancestors == "[]"
+    for route in result.routes {
+        assert route.provider == "allowed" && route.model == "upstream"
+        assert route.url == "https://api.openai.com/v1/chat/completions"
+        assert zoaholic.json.text(route.headers, "Authorization").starts_with("Bearer remote-")
+        assert !route.headers.contains("sk-middle") && !route.headers.contains("zk-final")
+        assert !route.headers.contains("visitor") && !route.headers.contains("wrong")
+    }
+    for invalid in ["hidden", "sk-middle", "zk-final", "sk-middle/public", "zk-final/public",
+                    "<sk-middle/public>", "%7Ak-final/public"] {
+        let rejected = test_plan(mut state, LOCAL_CONFIG, "visitor", invalid, 2)
+        assert rejected.routes.is_empty() && !rejected.error.contains("sk-middle") && !rejected.error.contains("zk-final")
+    }
+    let saved = save_state(state)
+    assert !saved.contains("sk-middle") && !saved.contains("zk-final")
+}
+
+test "local delegation respects the full hierarchy, groups, IP and exclusions on either side" {
+    let state = new_state()
+    for extra in [
+        r#""enabled":false"#, r#""groups":["unshared"]"#, r#""ip_blacklist":["192.0.2.0/24"]"#,
+        r#""preferences":{"excluded_channels":["allowed"]}"#, r#""preferences":{"excluded_models":["upstream"]}"#,
+        r#""preferences":{"excluded_models":["allowed/public"]}"#,
+    ] {
+        for id in ["outer", "middle", "inner"] {
+            let label = "\"id\":\"$id\""
+            let cfg = LOCAL_CONFIG.replace(label, "$label,$extra")
+            assert test_plan(mut state, cfg, "visitor", "public", 5).routes.is_empty()
+            let key = authenticate(cfg, "visitor", "192.0.2.1")
+            assert !models(cfg, key, "claude").contains("public")
+        }
+    }
+    let block = LOCAL_CONFIG.replace(r#""id":"outer""#, r#""id":"outer","preferences":{"excluded_channels":["zk-final"]}"#)
+    assert test_plan(mut state, block, "visitor", "public", 4).routes.is_empty()
+    let parent = r#"{"id":"root","api":"root-secret","model":["allowed/hidden"]},"#
+    for id in ["outer", "middle", "inner"] {
+        let label = "\"id\":\"$id\""
+        let base = LOCAL_CONFIG.replace(r#""api_keys":["#, "\"api_keys\":[$parent")
+        let config = base.replace(label, "$label,\"parent_id\":\"root\"")
+        assert validate(config).is_empty()
+        assert test_plan(mut state, config, "visitor", "public", 5).routes.is_empty()
+    }
+}
+
+test "delegated policies charge a shared ancestor once and debit all scopes atomically" {
+    let data = r#"{"api_keys":[{"id":"parent","api":"common","preferences":{"quota":{"request":"2/inf"}}},{"id":"caller","api":"fixture","model":["zk-destination/*"],"parent_id":"parent","preferences":{"quota":{"request":"5/inf","token":"20/inf","cost":"6/inf"}}},{"id":"target","api":"zk-destination","model":["p/m"],"parent_id":"parent","preferences":{"quota":{"request":"2/inf","token":"4/inf","cost":"2/inf"}}}],"providers":[{"provider":"p","api":["a","b"],"model":["m"]}],"preferences":{"quota":{"request":"2/inf"}}}"#
+    let state = new_state()
+    let access = authenticate(data, "fixture", "192.0.2.1")
+    let plan = plan(mut state, data, access, Request { model: "m" }, 100)
+    assert plan.status == 200 && plan.routes.len() == 2
+    assert begin(mut state, plan.routes[0], 101) && begin(mut state, plan.routes[1], 102)
+    let billed = billing_access(plan, move access)
+    assert billed.ancestors == r#"["parent"]"# && billed.key_id == "caller"
+    settle_usage(mut state, billed, "m", 3, 1, 0.5, 103)
+    assert caller_status(state, data, "key:token:default", 104) == 4.0
+    let rows = zoaholic.json.get(quota_status(state, data, 104), "quota_states")
+    for key in ["common", "fixture", "zk-destination"] {
+        let row = zoaholic.json.get(rows, key)
+        assert zoaholic.json.number(zoaholic.json.get(row, "key:request:default"), "current", -1.0) == 1.0
+    }
+    let target = zoaholic.json.get(rows, "zk-destination")
+    assert zoaholic.json.number(zoaholic.json.get(target, "key:cost:default"), "current", -1.0) == 0.5
+    let saved = save_state(state)
+    assert !saved.contains("zk-destination")
+    let restored = load_state(data, saved, 120)
+    assert test_plan(mut restored, data, "fixture", "m", 121).status == 429
+    assert test_plan(mut restored, data, "zk-destination", "m", 122).status == 429
+    assert caller_status(restored, data, "key:request:default", 123) == 1.0
+    let _ = reset_quota(mut restored, data, "zk-destination", "key:token:default", 130)
+    assert test_plan(mut restored, data, "fixture", "m", 131).status == 200
+    assert test_plan(mut restored, data, "common", "m", 132).status == 429
+}
+
+test "cyclic, excessively deep and BYOK delegation are rejected without outbound attempts" {
+    let state = new_state()
+    for ref in ["sk-middle", "zk-final", "zk-missing"] {
+        let config = LOCAL_CONFIG.replace("allowed/*", "$ref/*")
+        assert test_plan(mut state, config, "visitor", "public", 8).routes.is_empty()
+    }
+    let entries: Vec<str> = []
+    for i in 0..10u64 {
+        let next = i + 1
+        entries.push("{\"api\":\"sk-test-$i\",\"model\":[\"sk-test-$next/*\"]}")
+    }
+    entries.push(r#"{"api":"sk-test-10","model":["all"]}"#)
+    let config = zoaholic.json.set(LOCAL_CONFIG, "api_keys", zoaholic.json.array(entries))
+    assert test_plan(mut state, config, "sk-test-0", "public", 8).routes.is_empty()
+    assert test_plan(mut state, config, "sk-test-2", "public", 8).status == 200
+    let byok = LOCAL_CONFIG.replace("visitor", "bring-*")
+    assert test_plan(mut state, byok, "bring-personal", "public", 8).routes.is_empty()
+    let suffix = LOCAL_CONFIG.replace(r#""api":"sk-middle""#, r#""api":"sk-middle*""#)
+    assert test_plan(mut state, suffix, "visitor", "public", 8).routes.is_empty()
+}
+
+test "gateway credentials never become upstream credentials in configuration, probes, BYOK or OAuth lookups" {
+    for provider in [
+        r#"{"api":"sk-middle"}"#, r#"{"api":["!sk-middle"]}"#, r#"{"api":[{"zk-final":"label"}]}"#,
+        r#"{"api":["static:zk-final"]}"#, r#"{"engine":"azure","api":"resource:visitor"}"#,
+        r#"{"engine":"aws","aws_secret_key":"visitor"}"#, r#"{"provider":"sk-middle"}"#,
+        r#"{"model":[{"sk-middle":"public"}]}"#, r#"{"model":["zk-final/public"]}"#,
+        r#"{"model":["<zk-final/public>"]}"#, r#"{"model":["%7Ak-final/public"]}"#,
+        r#"{"preferences":{"headers":{"Authorization":"Bearer visitor"}}}"#,
+        r#"{"base_url":"https://example.invalid/v1?key=%73k-middle"}"#,
+        r#"{"preferences":{"cf_account_id":"sk-middle"}}"#,
+    ] {
+        assert !upstream_allowed(LOCAL_CONFIG, provider)
+        assert preview(provider, Request { model: "public" }, 0, "{}", LOCAL_CONFIG).is_none()
+    }
+    let state = new_state()
+    let invalid = LOCAL_CONFIG.replace("remote-A", "zk-final")
+    assert !validate(invalid).is_empty()
+    assert test_plan(mut state, invalid, "visitor", "public", 1).routes.is_empty()
+    let byok = r#"{"api_keys":[{"api":"bring-*"},{"api":"zk-local"}],"providers":[{"provider":"relay","model":["*"],"api":["*"]}]}"#
+    let key = authenticate(byok, "bring-zk-local", "")
+    assert discovery(byok, key).is_empty()
+    assert plan(mut state, byok, key, Request { model: "public" }, 2).routes.is_empty()
+    let provider = r#"{"provider":"p","engine":"claude-code","api":"slot","model":["public"]}"#
+    let oauth = r#"{"p":{"slot":{"type":"claude-code","access_token":"sk-middle"}}}"#
+    assert oauth_models(provider, oauth, 2, LOCAL_CONFIG).is_none()
+    assert preview(provider, Request { model: "public" }, 2, oauth, LOCAL_CONFIG).is_none()
+}

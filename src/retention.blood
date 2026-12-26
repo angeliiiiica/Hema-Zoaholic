@@ -1,0 +1,70 @@
+namespace zoaholic
+
+// The clock is in seconds since the epoch. Fail closed on an unknown zone
+// or invalid time so a typo cannot make a destructive job run early.
+priv fn clock_seconds(text: str) -> Option<i64> {
+    if text.len() != 5 || text.byte(2) != ':' { return .None }
+    let n: i64 = 0
+    for i in 0..5 {
+        if i == 2 { continue }
+        let digit = text.byte(i)
+        if digit < '0' || digit > '9' { return .None }
+        n = n * 10 + (digit - '0').to_i64()
+    }
+    if n / 100 >= 24 || n % 100 >= 60 { return .None }
+    .Some(n / 100 * 3600 + n % 100 * 60)
+}
+
+priv fn utc_offset(zone: str) -> Option<i64> {
+    if zone.is_empty() || zone == "UTC" { return .Some(0) }
+    let plus = zone.starts_with("+")
+    if !plus && !zone.starts_with("-") { return .None }
+    let rest = zone.strip_prefix(if plus { "+" } else { "-" }) ?? return .None
+    let offset = clock_seconds(rest) ?? return .None
+    if offset > 14 * 3600 { return .None }
+    .Some(if plus { offset } else { -offset })
+}
+
+@derive(Copy)
+priv struct Cleanup {
+    next_check: i64 = 0
+    completed: i64 = 0
+}
+
+@derive(Copy)
+priv struct Expiry {
+    target: i64
+    cutoff: i64
+}
+
+priv fn due(prefs: str, now: i64, completed: i64) -> Option<Expiry> {
+    if zoaholic.json.text(prefs, "log_retention_mode") != "auto_delete" { return .None }
+    let count = zoaholic.json.get(prefs, "log_retention_days")
+    let days = if count.is_empty() { 30i64 } else { zoaholic.json.integer(prefs, "log_retention_days", 0) }
+    if days < 1 || days > 3650 { return .None }
+    let zone = zoaholic.json.get(prefs, "log_retention_timezone")
+    if !zone.is_empty() && !zone.starts_with("\"") { return .None }
+    let offset = utc_offset(zoaholic.json.unquote(zone)) ?? return .None
+    let raw = zoaholic.json.get(prefs, "log_retention_run_at")
+    let local = if raw.is_empty() { "03:00" } else { zoaholic.json.unquote(raw) }
+    let at = clock_seconds(local) ?? return .None
+    // Match the ten-minute startup grace period, including midnight.
+    let target = (now + offset - at) / 86400 * 86400 + at - offset
+    if target <= completed || target > now || now - target > 600 { return .None }
+    let cutoff = target - days * 86400
+    if cutoff < 1 { return .None }
+    .Some(Expiry { target, cutoff })
+}
+
+priv fn expire_logs(mut app: App, db: zoaholic.store.Database, now: i64)
+    needs { zoaholic.store.SQLite, std.sys.Stdio } {
+    if now < app.cleanup.next_check { return }
+    app.cleanup.next_check = now + 30
+    let prefs = zoaholic.json.get(app.config, "preferences")
+    let .Some(task) = due(prefs, now, app.cleanup.completed) else { return }
+    if (try db.expire_before(task.cutoff)).is_err() {
+        std.sys.Stdio.eprintln("Scheduled log cleanup failed. Check storage and access.")
+        return
+    }
+    app.cleanup.completed = task.target
+}

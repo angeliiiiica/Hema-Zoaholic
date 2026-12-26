@@ -6,11 +6,15 @@ import { createApiKeyClientId } from '../../../lib/apiKeyClientId';
 import { toastError, toastWarning, fmtErr } from '../../../components/Toast';
 import type { ChannelOption, ProviderFormData } from '../types';
 import { getOAuthQuota, getQuotaFromSource, normalizeOAuthAccountStateMap } from '../utils';
+import { accountInput, canAuthorize, manualCallback, useServerCapabilities } from '../../../lib/serverCapabilities';
 
 export interface OAuthManualState {
   idx: number;
   state: string;
   provider: string;
+  redirectUri?: string;
+  authUrl?: string;
+  issuer?: string;
 }
 
 export interface UseChannelOAuthParams {
@@ -62,6 +66,7 @@ export function useChannelOAuth({
   channelTypes,
   setFocusedKeyIdx,
 }: UseChannelOAuthParams): UseChannelOAuthResult {
+  const features = useServerCapabilities();
   // 修改原因：OAuth 状态原先混在 useChannelEditor 中，使编辑 hook 同时承担账号同步、导入、登录和 UI 派生职责。
   // 修改方式：把 OAuth 账号、导入弹窗、手动回调和交换状态集中放入独立 hook，由 useChannelEditor 组合返回。
   // 目的：在不继续拆分 CRUD、Key、子渠道等逻辑的前提下，降低 useChannelEditor 的体积和职责范围。
@@ -78,10 +83,11 @@ export function useChannelOAuth({
 
   const isOAuthOverlayOpen = importModalIdx !== null || oauthManualState !== null;
   const selectedChannelType = channelTypes.find(c => c.id === (formData?.engine || ''));
-  const isOAuthEngine = selectedChannelType?.is_oauth ?? false;
+  const isOAuthEngine = !!selectedChannelType?.is_oauth && formData?.auth_mode !== 'api_key';
   const rawImportPlaceholderValue = selectedChannelType?.ui_slots?.import_placeholder;
   const rawImportPlaceholder = typeof rawImportPlaceholderValue === 'string' ? rawImportPlaceholderValue : undefined;
-  const importPlaceholder = rawImportPlaceholder && !rawImportPlaceholder.trimStart().startsWith('export')
+  const importPlaceholder = features.oauth_json_import ? '{"access_token":"…","expires_at":"…"}'
+    : rawImportPlaceholder && !rawImportPlaceholder.trimStart().startsWith('export')
     ? rawImportPlaceholder
     : 'refresh_token...';
 
@@ -99,6 +105,7 @@ export function useChannelOAuth({
   }, [setFormData]);
 
   const refreshOAuthAccounts = useCallback(async (opts?: { syncFormKeys?: boolean }) => {
+    const sequence = ++oauthRefreshSeqRef.current;
     // 修改原因：OAuth 账号列表按 provider name 分层保存，打开编辑面板和登录成功后都要读取当前渠道分组。
     // 修改方式：请求 /v1/oauth/accounts?provider=当前渠道名，成功后统一归一化 quota 字段。
     // 目的：避免不同 OAuth 渠道之间串读同邮箱账号状态。
@@ -109,17 +116,19 @@ export function useChannelOAuth({
     }
     try {
       const res = await apiFetch(`/v1/oauth/accounts?provider=${encodeURIComponent(providerName)}`, { headers: { Authorization: `Bearer ${token}` } });
+      if (sequence !== oauthRefreshSeqRef.current) return;
       if (!res.ok) {
         setOauthAccounts({});
         return;
       }
       const data = await res.json();
+      if (sequence !== oauthRefreshSeqRef.current) return;
       const normalized = normalizeOAuthAccountStateMap(data);
       setOauthAccounts(normalized);
       // 把 oauth_state 中存在但 formData.api_keys 中不存在的 key 追加到表单
       if (opts?.syncFormKeys && normalized && Object.keys(normalized).length > 0) {
         setFormData(prev => {
-          if (!prev) return prev;
+          if (!prev || prev.provider.trim() !== providerName) return prev;
           const existingKeys = new Set(prev.api_keys.map(k => k.key.replace(/^!/, '').trim()));
           const newKeyIds = Object.keys(normalized).filter(k => k && !existingKeys.has(k));
           if (newKeyIds.length === 0) return prev;
@@ -130,7 +139,7 @@ export function useChannelOAuth({
         });
       }
     } catch {
-      setOauthAccounts({});
+      if (sequence === oauthRefreshSeqRef.current) setOauthAccounts({});
     }
   }, [token, formData?.provider, setFormData]);
 
@@ -140,10 +149,11 @@ export function useChannelOAuth({
     // 目的：保持账号列表随当前 provider 同步，并减少无效状态残留。
     if (isModalOpen && isOAuthEngine) {
       void refreshOAuthAccounts();
-    } else if (!isModalOpen) {
+    } else {
       oauthMessageCleanupRef.current?.();
       setOauthAccounts({});
     }
+    return () => { oauthRefreshSeqRef.current += 1; };
   }, [isModalOpen, isOAuthEngine, refreshOAuthAccounts]);
 
   useEffect(() => {
@@ -156,7 +166,7 @@ export function useChannelOAuth({
     // 修改原因：OAuth 面板打开后，已有账号如果缺少标准 quota，需要自动批量补查一次余额。
     // 修改方式：筛出 active 且无 quota 的账号，调用 /v1/channels/balance 后只写入标准 quota_inner/quota_outer 和 raw。
     // 目的：让 OAuth Key 行无需用户手动点击余额也能显示后端可得的配额信息。
-    if (!isModalOpen || !isOAuthEngine) return;
+    if (!isModalOpen || !isOAuthEngine || features.oauth_quota === false) return;
     const providerName = (formData?.provider || '').trim();
     if (!providerName) return;
     const targets = Object.entries(oauthAccounts).filter(([, account]) => {
@@ -174,14 +184,8 @@ export function useChannelOAuth({
     const controller = new AbortController();
     let cancelled = false;
 
-    setOauthAccounts(prev => {
-      const next = { ...prev };
-      for (const [keyId] of targets) {
-        if (next[keyId]) next[keyId] = { ...next[keyId], _quota_loading: true };
-      }
-      return next;
-    });
-
+    // Avoid changing this effect's account dependency until the request has
+    // finished. An intermediate state update would cancel the request itself.
     apiFetch('/v1/channels/balance', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
@@ -212,7 +216,8 @@ export function useChannelOAuth({
           for (const [keyId] of targets) {
             const current = next[keyId];
             if (!current) continue;
-            const { _quota_loading: _unusedLoading, ...accountWithoutLoading } = current;
+            const accountWithoutLoading = { ...current };
+            delete accountWithoutLoading._quota_loading;
             const result = perAccount[keyId] || data;
             if (result && typeof result === 'object') {
               const quotaResult = getQuotaFromSource(result);
@@ -238,8 +243,8 @@ export function useChannelOAuth({
           for (const [keyId] of targets) {
             const current = next[keyId];
             if (!current) continue;
-            const { _quota_loading: _unusedLoading, ...accountWithoutLoading } = current;
-            next[keyId] = { ...accountWithoutLoading, _quota_unavailable: true };
+            next[keyId] = { ...current, _quota_unavailable: true };
+            delete next[keyId]._quota_loading;
           }
           return next;
         });
@@ -249,7 +254,8 @@ export function useChannelOAuth({
       cancelled = true;
       controller.abort();
     };
-  }, [isModalOpen, isOAuthEngine, oauthAccounts, token, formData?.provider]);
+  }, [isModalOpen, isOAuthEngine, oauthAccounts, token, formData?.provider, formData?.base_url,
+    formData?.engine, formData?.preferences, features.oauth_quota]);
 
   const handleOAuthKeyFocus = (idx: number, keyStr: string) => {
     oauthKeyFocusSnapshotRef.current[idx] = keyStr;
@@ -312,21 +318,31 @@ export function useChannelOAuth({
         toastError('渠道名为空，无法导入 OAuth 凭证');
         return;
       }
+      let fields: Record<string, unknown>;
+      try {
+        fields = accountInput(importToken, features, formData.engine);
+      } catch (error) {
+        toastError(error instanceof Error ? error.message : '请检查账号格式。');
+        return;
+      }
       const res = await apiFetch('/v1/oauth/import', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ provider: providerName, key_id: keyId, type: formData.engine, refresh_token: importToken.trim() }),
+        body: JSON.stringify({ key_id: keyId, ...fields, provider: providerName, type: formData.engine }),
       });
       if (res.ok) {
         const data = await res.json();
         if (!data.already_exists) updateKeyAtIndex(importModalIdx, data.key_id || keyId);
-        setOauthAccounts(prev => ({ ...prev, [data.key_id || keyId]: prev[data.key_id || keyId] || { type: formData.engine, status: 'active' } }));
+        setOauthAccounts(prev => ({ ...prev, [data.key_id || keyId]: { type: formData.engine, status: data.status || 'active' } }));
+        if (features.oauth_json_import) void refreshOAuthAccounts();
         setImportModalIdx(null);
         setImportToken('');
       } else {
         const err = await res.json().catch(() => ({}));
         toastError(fmtErr(err, res.status), '导入失败');
       }
+    } catch {
+      toastError('账号导入请求失败，请检查服务连接。');
     } finally {
       setImporting(false);
     }
@@ -336,7 +352,7 @@ export function useChannelOAuth({
     // 修改原因：浏览器 OAuth 登录包含 authorize 请求、弹窗和 postMessage 回调，必须整体随 OAuth hook 迁移。
     // 修改方式：在 hook 内注册 message 监听器，成功或超时后移除监听器，并把 key_id 写回当前 Key 行。
     // 目的：避免拆分后丢失回调清理逻辑，防止重复监听导致重复写入。
-    if (!formData) return;
+    if (!formData || !canAuthorize(features, formData.engine)) return;
     const providerName = formData.provider.trim();
     if (!providerName) {
       toastError('渠道名为空，无法发起 OAuth 登录');
@@ -351,12 +367,27 @@ export function useChannelOAuth({
         toastError(fmtErr(err, res.status), '发起登录失败');
         return;
       }
-      const { auth_url, state, mode } = await res.json();
+      const { auth_url, state, mode, redirect_uri, issuer } = await res.json();
       if (typeof state !== 'string' || !state) {
         toastError('授权状态无效，请重试', '发起登录失败');
         return;
       }
       const expectedOrigin = window.location.origin;
+      if (mode === 'manual' && features.oauth_browser_engines) {
+        const auth = new URL(auth_url);
+        if (!redirect_uri || auth.protocol !== 'https:' || auth.origin !== issuer || auth.username || auth.password ||
+            auth.searchParams.get('state') !== state || auth.searchParams.get('redirect_uri') !== redirect_uri ||
+            auth.searchParams.get('code_challenge_method') !== 'S256' || !auth.searchParams.get('code_challenge')) {
+          toastError('授权请求不完整，请重新登录。');
+          return;
+        }
+        // Manual native login needs no access to the opener. The dialog also
+        // offers a direct link if the browser suppresses this popup.
+        window.open(auth.href, '_blank', 'noopener,noreferrer,width=600,height=700');
+        setOauthManualState({ idx, state, provider: providerName, redirectUri: redirect_uri, authUrl: auth.href, issuer });
+        setManualUrl('');
+        return;
+      }
       if (mode === 'manual') {
         const authWindow = window.open(auth_url, '_blank', 'width=600,height=700');
         if (!authWindow) {
@@ -370,11 +401,8 @@ export function useChannelOAuth({
       oauthMessageCleanupRef.current?.();
       let authWindow: Window | null = null;
       let timeoutId: number | undefined;
-      let handler: ((event: MessageEvent) => void) | undefined;
       const cleanup = () => {
-        if (handler) {
-          window.removeEventListener('message', handler);
-        }
+        window.removeEventListener('message', handler);
         if (timeoutId !== undefined) {
           window.clearTimeout(timeoutId);
           timeoutId = undefined;
@@ -384,7 +412,7 @@ export function useChannelOAuth({
         }
       };
       // ⚠️ 高风险边界：窗口消息处理前必须严格核对预期 origin、授权窗口引用及非空 state/provider，切勿改为可选校验。
-      handler = (event: MessageEvent) => {
+      const handler = (event: MessageEvent) => {
         if (event.origin !== expectedOrigin) return;
         if (event.source !== authWindow) return;
         if (!authWindow) return;
@@ -419,33 +447,11 @@ export function useChannelOAuth({
     if (!oauthManualState || !manualUrl.trim()) return;
     setExchanging(true);
     try {
-      // 修改原因：Anthropic 新的 redirect_uri (platform.claude.com) 不再在 URL 参数中携带 code，
-      //   而是在页面上显示纯文本的 authentication code 让用户复制。
-      // 修改方式：先尝试解析为 URL（兼容旧流程），失败则将整个输入作为纯 auth code 处理。
-      // 目的：同时支持粘贴完整回调 URL 和纯 authentication code 文本。
-      const input = manualUrl.trim();
-      let code: string | null = null;
-      let callbackState: string | null = null;
-      try {
-        const url = new URL(input);
-        code = url.searchParams.get('code');
-        callbackState = url.searchParams.get('state');
-      } catch {
-        // 不是合法 URL，将整个输入作为 auth code（可能包含 #state 后缀）
-        code = input;
-      }
-      if (!code) {
-        toastError('未找到 authorization code');
-        return;
-      }
-      if (callbackState && callbackState !== oauthManualState.state) {
-        toastError('state 不匹配，可能不是本次登录的回调');
-        return;
-      }
+      const callback = manualCallback(manualUrl, oauthManualState);
       const res = await apiFetch('/v1/oauth/exchange', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ provider: oauthManualState.provider, code, state: oauthManualState.state }),
+        body: JSON.stringify({ provider: oauthManualState.provider, ...callback }),
       });
       if (res.ok) {
         const data = await res.json();
@@ -455,6 +461,10 @@ export function useChannelOAuth({
         setManualUrl('');
       } else {
         const err = await res.json().catch(() => ({}));
+        if (oauthManualState.redirectUri) {
+          setOauthManualState(null);
+          setManualUrl('');
+        }
         toastError(fmtErr(err, res.status), 'Token 交换失败');
       }
     } catch (e) {

@@ -6,6 +6,7 @@ import { parseEnabledPluginValue, type EnabledPluginValue } from '../../../lib/p
 import type { UseChannelEditorResult } from '../hooks/useChannelEditor';
 import type { ChannelOption, SubChannelFormData } from '../types';
 import { ChannelModels } from './ChannelModels';
+import { useServerCapabilities } from '../../../lib/serverCapabilities';
 import { PlaneUnion } from './PlaneUnion';
 
 interface Props {
@@ -50,6 +51,7 @@ function BodyOverride({ value, update }: { value: unknown; update: (body: unknow
 }
 
 export function ChannelChildren({ state, onPlugins, onEdit }: Props) {
+  const features = useServerCapabilities();
   const { formData, updateFormData, openKeyTestDialog, channelTypes, openFetchModelsDialog, fetchingModels } = state;
   if (!formData) return null;
   const subs = formData.sub_channels;
@@ -98,10 +100,11 @@ export function ChannelChildren({ state, onPlugins, onEdit }: Props) {
             </div>
             <ChannelModels value={sub} onChange={patch} input={sub._modelInput || ''} onInput={_modelInput => {
               state.setFormData(prev => prev && ({ ...prev, sub_channels: prev.sub_channels.map((s, j) => i === j ? { ...s, _modelInput } : s) }));
-            }} onFetch={() => openFetchModelsDialog(i)} fetching={fetchingModels} />
+            }} onFetch={channelTypes.find(t => t.id === sub.engine)?.has_models_adapter === false
+              ? undefined : () => openFetchModelsDialog(i)} fetching={fetchingModels} />
             <div className="ce-fields">
               <label className="ce-wide">API 地址<input value={sub.base_url || ''} placeholder={formData.base_url || '继承主渠道'} onChange={e => patch({ base_url: e.target.value })} /></label>
-              {channelTypes.some(t => t.id === sub.engine && t.is_oauth) && <label className="ce-wide">Token URL<input value={sub.token_url || ''} placeholder={formData.token_url || '继承主渠道'} onChange={e => patch({ token_url: e.target.value })} /></label>}
+              {!features.oauth_json_import && channelTypes.some(t => t.id === sub.engine && t.is_oauth) && <label className="ce-wide">Token URL<input value={sub.token_url || ''} placeholder={formData.token_url || '继承主渠道'} onChange={e => patch({ token_url: e.target.value })} /></label>}
               <label>模型前缀<input value={sub.model_prefix || ''} placeholder={formData.model_prefix || '继承主渠道'} onChange={e => patch({ model_prefix: e.target.value })} /></label>
               <label>权重<input type="number" value={sub.preferences.weight ?? ''} placeholder={`继承 ${formData.preferences.weight ?? 10}`} onChange={e => preference('weight', e.target.value === '' ? undefined : e.target.valueAsNumber)} /></label>
             </div>

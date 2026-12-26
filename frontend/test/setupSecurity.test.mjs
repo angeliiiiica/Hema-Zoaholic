@@ -89,6 +89,15 @@ async function load(status = fresh, initResponse = response({admin_api_key: 'res
   return app;
 }
 
+test('database recovery preserves channels and never promises a YAML backup', async () => {
+  const recovery = {...fresh, has_config: true, has_admin_user: true, requires_existing_password: true};
+  const native = await load({...recovery, config_storage: 'database'});
+  assert.match(JSON.stringify(native.view()), /保留现有渠道和偏好设置/);
+  assert.doesNotMatch(JSON.stringify(native.view()), /config_backups/);
+  const legacy = await load(recovery);
+  assert.match(JSON.stringify(legacy.view()), /config_backups/);
+});
+
 test('status request is uncached and unavailable status keeps submission closed', async () => {
   for (const fail of [() => { throw new Error('network unavailable'); }, () => response({}, 503)]) {
     const app = harness(fail);

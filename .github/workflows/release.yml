@@ -1,17 +1,16 @@
-name: Build and Release PEX
+name: Native Blood release
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ['v*']
   workflow_dispatch:
 
 concurrency:
-  group: release-pex-${{ github.ref }}
+  group: native-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -19,108 +18,64 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            platform: linux
-            arch: x86_64
-          - os: macos-latest
-            platform: macos
-            arch: arm64
-
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+          - os: macos-15
+            platform: macos-arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
-
+    env:
+      BLOOD_CPU: generic
+      PLATFORM: ${{ matrix.platform }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v4
         with:
-          version: "0.8.0"
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+          persist-credentials: false
+      - uses: actions/setup-node@v4
         with:
-          python-version: '3.11'
-
-      - name: Install build tools
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install native headers
+        if: runner.os == 'Linux'
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install pex
-
-      - name: Resolve Version
-        id: resolve_version
-        shell: bash
+          sudo apt-get update
+          sudo apt-get install -y clang libcurl4-openssl-dev libsqlite3-dev libssl-dev libpq-dev libmariadb-dev
+      - name: Build, test and package
         run: |
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-          else
-            VERSION=$(grep -E '^version\s*=\s*"' pyproject.toml | head -n 1 | cut -d'"' -f2)
-          fi
-
-          if [[ -z "$VERSION" ]]; then
-            echo "::error::Failed to resolve version"
-            exit 1
-          fi
-
-          echo "VERSION=$VERSION" >> $GITHUB_ENV
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "Resolved VERSION=$VERSION"
-
-      - name: Export dependencies (requirements.txt)
-        shell: bash
-        run: |
-          # 修改原因：uv export 默认把项目自身导出为可编辑依赖 "-e ."，pex 无法解析该条目，导致 v1.7.5 起所有 tag 的 PEX 构建失败。
-          # 修改方式：导出时加 --no-emit-project 跳过项目自身，pex 已通过 -D . 打包仓库目录，无需在 requirements 中重复声明。
-          uv export --format requirements-txt --no-dev --no-emit-project -o requirements.txt
-          echo "Exported requirements.txt:"
-          head -n 50 requirements.txt
-
-      - name: Build PEX
-        shell: bash
-        run: |
-          OUT="zoaholic-${{ matrix.platform }}-${{ matrix.arch }}-${VERSION}.pex"
-
-          pex -D . -r requirements.txt \
-            -c uvicorn \
-            --inject-args 'main:app --host 0.0.0.0 --port 8000' \
-            --interpreter-constraint '==3.11.*' \
-            -o "$OUT"
-
-          ls -lh "$OUT"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+          make all check test
+          ./tests/run-http.sh
+          ./scripts/package-native.sh "zoaholic-$PLATFORM"
+          cd target
+          shasum -a 256 "zoaholic-$PLATFORM.tar.gz" > "zoaholic-$PLATFORM.sha256"
+      - uses: actions/upload-artifact@v4
         with:
-          name: pex-${{ matrix.platform }}-${{ matrix.arch }}
-          path: zoaholic-${{ matrix.platform }}-${{ matrix.arch }}-${{ env.VERSION }}.pex
+          name: zoaholic-${{ matrix.platform }}
+          path: |
+            target/zoaholic-*.tar.gz
+            target/zoaholic-*.sha256
           if-no-files-found: error
 
   release:
-    needs: build
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    needs: build
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
-
+    permissions:
+      contents: write
     steps:
-      - name: Download artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
+          pattern: zoaholic-*
           path: dist
-
-      - name: List artifacts
-        shell: bash
-        run: |
-          ls -R dist
-
-      - name: Create GitHub Release (upload all PEX)
-        uses: softprops/action-gh-release@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          merge-multiple: true
+      - name: Verify archive hashes
+        run: cd dist && sha256sum -c *.sha256
+      - uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
-          name: Release ${{ github.ref_name }}
-          draft: false
-          prerelease: false
           files: |
-            dist/**/*.pex
+            dist/*.tar.gz
+            dist/*.sha256
+          fail_on_unmatched_files: true

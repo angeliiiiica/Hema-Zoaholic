@@ -1,0 +1,164 @@
+namespace zoaholic.oauth
+
+/// One in-flight token rotation per gateway. Aliases of the same connection
+/// share a rotation; unrelated accounts and late administrator edits do not.
+pub struct Scheduler {
+    priv next: i64 = 0
+    priv blocked: Map<str, i64> = Map.new()
+    priv flight: Option<Flight> = .None
+}
+
+pub fn scheduler() -> Scheduler { Scheduler {} }
+
+priv struct Flight {
+    handle: u64 = 0
+    identity: str
+    engine: str
+    refresh: str
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn issuer(engine: str) -> str {
+    match engine {
+        "codex" => "https://auth.openai.com/oauth/token",
+        "claude-code" => "https://platform.claude.com/v1/oauth/token",
+        "gemini-cli" | "antigravity" => "https://oauth2.googleapis.com/token",
+        "grok" => "https://auth.x.ai/oauth2/token",
+        _ => "",
+    }
+}
+
+priv fn available(value: str) -> bool {
+    if value.is_empty() || value.len() > 32768 { return false }
+    for c in value.chars() { if c <= 32 || c >= 127 { return false } }
+    true
+}
+
+priv fn form_field(mut body: str, key: str, value: str) {
+    if !body.is_empty() { body.push("&") }
+    body.push("$key=")
+    std.enc.push_percent(mut body, value, .Form)
+}
+
+priv fn request_body(client: Client, refresh: str) -> str {
+    if client.engine == "claude-code" {
+        let body = "{\"grant_type\":\"refresh_token\",\"refresh_token\":${zoaholic.json.quote(refresh)},\"client_id\":${zoaholic.json.quote(client.client_id)}}"
+        if client.secret.is_empty() { return body }
+        return zoaholic.json.set(body, "client_secret", zoaholic.json.quote(client.secret))
+    }
+    let params = "grant_type=refresh_token"
+    form_field(mut params, "client_id", client.client_id)
+    form_field(mut params, "refresh_token", refresh)
+    if !client.secret.is_empty() { form_field(mut params, "client_secret", client.secret) }
+    params
+}
+
+priv fn fingerprint(engine: str, token: str) -> str {
+    std.enc.hex_32(std.crypto.sha256("$engine:$token"))
+}
+
+priv fn due(record: str, now: i64) -> bool {
+    let status = zoaholic.json.text(record, "status")
+    if status != "active" && status != "needs_refresh" { return false }
+    if status == "needs_refresh" || zoaholic.json.text(record, "access_token").is_empty() { return true }
+    let expires = zoaholic.json.integer(record, "expires_at", std.i64.MAX)
+    expires <= now / 1000 + 120
+}
+
+priv fn next_rotation(data: str, clients: Vec<Client>, blocked: Map<str, i64>, now: i64) -> Option<Flight> {
+    for provider in zoaholic.json.fields(data) {
+        for row in zoaholic.json.fields(provider.value) {
+            if !due(row.value, now) { continue }
+            let refresh = zoaholic.json.text(row.value, "refresh_token")
+            if !available(refresh) { continue }
+            let engine = zoaholic.json.text(row.value, "type")
+            if issuer(engine).is_empty() { continue }
+            let identity = fingerprint(engine, refresh)
+            if (blocked.lookup(identity) ?? 0) > now { continue }
+            for client in clients {
+                if client.engine == engine {
+                    return .Some(Flight { identity, engine, refresh })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn apply_rotation(data: str, flight: Flight, response: str, now: i64) -> str {
+    if !zoaholic.json.valid(response) { return "" }
+    let access = zoaholic.json.text(response, "access_token")
+    let refresh = zoaholic.json.text(response, "refresh_token")
+    if !available(access) || (!refresh.is_empty() && !available(refresh)) { return "" }
+    let seconds = zoaholic.json.integer(response, "expires_in", 3600)
+    if seconds < 1 || seconds > 31_536_000 { return "" }
+    let expires = now / 1000 + seconds
+    let providers = zoaholic.json.fields(data)
+    let changed = false
+    for provider in mut providers {
+        let records = zoaholic.json.fields(provider.value)
+        let edited = false
+        for row in mut records {
+            if zoaholic.json.text(row.value, "type") != flight.engine ||
+               zoaholic.json.text(row.value, "refresh_token") != flight.refresh { continue }
+            let status = zoaholic.json.text(row.value, "status")
+            if status != "active" && status != "needs_refresh" { continue }
+            let record = zoaholic.json.set(row.value, "access_token", zoaholic.json.quote(access))
+            if !refresh.is_empty() {
+                record = zoaholic.json.set(record, "refresh_token", zoaholic.json.quote(refresh))
+            }
+            record = zoaholic.json.set(record, "expires_at", "$expires")
+            row.value = zoaholic.json.set(record, "status", r#""active""#)
+            edited = true
+        }
+        if edited { changed = true; provider.value = zoaholic.json.object(records) }
+    }
+    if changed { zoaholic.json.object(providers) } else { "" }
+}
+
+pub fn Scheduler.changed(mut s: Scheduler) { s.next = 0 }
+
+pub fn Scheduler.shutdown(mut s: Scheduler) needs { zoaholic.net.IO } {
+    if std.mem.replace(mut s.flight, .None) is .Some(flight) {
+        zoaholic.net.IO.drop(flight.handle)
+    }
+}
+
+priv fn finish(mut s: Scheduler, move flight: Flight, data: str, now: i64) -> str needs { zoaholic.net.IO } {
+    let read = zoaholic.net.pull(flight.handle, mut flight.body, 262144)
+    let code = zoaholic.net.IO.result(flight.handle)
+    if read && code < 0 { s.flight = .Some(move flight); return "" }
+    let status = zoaholic.net.IO.status(flight.handle)
+    zoaholic.net.IO.drop(flight.handle)
+    let updated = if read && status == 200 && code == 0 {
+        apply_rotation(data, flight, flight.body.to_str() ?? "", now)
+    } else { "" }
+    if s.blocked.len() >= 4096 { s.blocked = Map.new() }
+    // Avoid excessive exchanges on invalid_grant, short-lived responses or
+    // upstream throttling. Reuse unexpired access tokens in the meantime.
+    let wait: i64 = if status == 429 || status == 400 || status == 401 { 300000 } else { 30000 }
+    s.blocked.insert(flight.identity.clone(), now + wait)
+    s.next = now + 250
+    updated
+}
+
+pub fn Scheduler.tick(mut s: Scheduler, data: str, clients: Vec<Client>, now: i64) -> str needs { zoaholic.net.IO } {
+    if std.mem.replace(mut s.flight, .None) is .Some(flight) {
+        return finish(mut s, move flight, data, now)
+    }
+    if clients.is_empty() || data == "{}" || s.next > now { return "" }
+    s.next = now + 10000
+    let .Some(flight) = next_rotation(data, clients, s.blocked, now) else { return "" }
+    for client in clients {
+        if client.engine != flight.engine { continue }
+        let spec = zoaholic.net.Upstream {
+            url: issuer(client.engine), restricted: true, timeout: 20000,
+            content_type: if client.engine == "claude-code" { "application/json" } else { "application/x-www-form-urlencoded" },
+            headers: r#"{"Accept":"application/json"}"#
+        }
+        flight.handle = spec.start(request_body(client, flight.refresh))
+        if flight.handle != 0 { s.flight = .Some(move flight) }
+        return ""
+    }
+    ""
+}

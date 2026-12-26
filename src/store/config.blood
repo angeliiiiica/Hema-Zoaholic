@@ -1,0 +1,100 @@
+/// Parse one YAML or JSON document without deserializing application types.
+/// Both the input and the expanded representation have independent bounds.
+namespace zoaholic.store
+
+pub const CONFIG_LIMIT: u64 = 16_777_216
+
+@derive(Copy)
+priv struct Budget {
+    aliases: u64 = 1024
+    nodes: u64 = 200000
+    bytes: u64 = CONFIG_LIMIT
+}
+
+priv fn scalar(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    let .Some(s) = doc.as_str(id) else { return "" }
+    if !(doc.scalar_style(id) is .Plain) { return zoaholic.json.quote(s) }
+    if doc.is_null(id) { return "null" }
+    if doc.as_bool(id) is .Some(v) { return std.json.encode(v) }
+    if doc.as_i64(id) is .Some(n) { return std.json.encode(n) }
+    if doc.as_u64(id) is .Some(n) { return std.json.encode(n) }
+    if doc.as_f64(id) is .Some(n) {
+        if !n.is_finite() { return "" }
+        return std.json.encode(n)
+    }
+    zoaholic.json.quote(s)
+}
+
+priv fn map_yaml(doc: yaml.Doc, id: yaml.NodeId, depth: u64, mut budget: Budget) -> str {
+    let entries: Vec<zoaholic.json.Field> = []
+    let inherited = "{}"
+    let next = doc.first_child(id)
+    while next is .Some(k) {
+        if !(doc.kind(k) is .Scalar) || doc.tag(k).is_some() { return "" }
+        let .Some(key) = doc.as_str(k) else { return "" }
+        let .Some(v) = doc.next_child(id, k) else { return "" }
+        if key.len() > budget.bytes { return "" }
+        budget.bytes -= key.len()
+        let raw = yaml_value(doc, v, depth + 1, mut budget)
+        if raw.is_empty() { return "" }
+        if key == "<<" && doc.scalar_style(k) is .Plain {
+            if raw.starts_with("{") {
+                inherited = raw.clone()
+            } else if raw.starts_with("[") {
+                for base in zoaholic.json.items(raw) {
+                    if !base.starts_with("{") { return "" }
+                    inherited = zoaholic.json.merge(base, inherited)
+                }
+            } else { return "" }
+        } else {
+            entries.push(zoaholic.json.Field { key: key.clone(), value: raw.clone() })
+        }
+        next = doc.next_child(id, v)
+    }
+    let original = zoaholic.json.object(entries)
+    if inherited == "{}" { original } else { zoaholic.json.merge(inherited, original) }
+}
+
+priv fn yaml_value(doc: yaml.Doc, node: yaml.NodeId, depth: u64, mut budget: Budget) -> str {
+    if depth > 64 || budget.nodes == 0 { return "" }
+    budget.nodes -= 1
+    let .Some(id) = doc.resolve_with_budget(node, mut budget.aliases) else { return "" }
+    if doc.tag(id).is_some() { return "" }
+    match doc.kind(id) {
+        .Scalar => {
+            let value = scalar(doc, id)
+            if value.len() > budget.bytes { return "" }
+            budget.bytes -= value.len()
+            value
+        },
+        .Seq => {
+            let out: Vec<str> = []
+            let next = doc.first_child(id)
+            while next is .Some(k) {
+                let value = yaml_value(doc, k, depth + 1, mut budget)
+                if value.is_empty() { return "" }
+                out.push(value)
+                next = doc.next_child(id, k)
+            }
+            zoaholic.json.array(out)
+        },
+        .Map => map_yaml(doc, id, depth, mut budget),
+        _ => "",
+    }
+}
+
+pub fn parse_config(raw: str) -> str {
+    if raw.is_empty() || raw.len() > CONFIG_LIMIT { return "" }
+    if raw.trim().starts_with("{") && zoaholic.json.valid(raw) { return raw.trim() }
+    let options = yaml.Options {
+        max_depth: 64, max_nodes: 200000, max_alias_expansions: 1024,
+        max_input_bytes: CONFIG_LIMIT, max_decoded_bytes: CONFIG_LIMIT,
+        allow_duplicate_keys: false, validate_aliases: true
+    }
+    let doc = yaml.parse_with(raw, options) ?? return ""
+    let .Some(root) = doc.root_id() else { return "" }
+    if !(doc.kind(root) is .Map) { return "" }
+    let budget = Budget {}
+    let value = yaml_value(doc, root, 0, mut budget)
+    if value.len() <= CONFIG_LIMIT && zoaholic.json.valid(value) { value } else { "" }
+}

@@ -1,0 +1,152 @@
+namespace zoaholic.admin
+
+priv const ACCOUNT_CHANNELS: str = r#"{"providers":[{"provider":"source","engine":"claude-code","api":[{"!primary":"retained label"}]},{"provider":"destination","engine":"claude-code","api":[]},{"provider":"other","engine":"gemini-cli","api":[]}],"api_keys":[{"id":"test","api":"fixture-control","role":"admin"}]}"#
+
+priv const ACCOUNT_INPUT: str = r#"{"provider":"source","type":"claude-code","key_id":"primary","access_token":"fixture-short-lived","refresh_token":"fixture-long-lived","expires_at":"2024-01-02T00:00:00Z"}"#
+
+priv fn import_fixture(body: str) -> Reply needs { zoaholic.security.Crypto } {
+    let request = Request {
+        method: "POST", path: "/v1/oauth/import", body, config: ACCOUNT_CHANNELS, now: LOG_NOW,
+        ..blank_request()
+    }
+    oauth_route(request)
+}
+
+test "OAuth records are isolated from browser configuration and account listings" {
+    provide { zoaholic.security.Crypto } {
+        let imported = import_fixture(ACCOUNT_INPUT)
+        assert imported.status == 200
+        assert zoaholic.json.flag(imported.body, "already_exists", false)
+        assert !imported.body.contains("fixture-")
+        assert imported.config.is_empty()
+        let private_record = zoaholic.json.get(zoaholic.json.get(imported.oauth, "source"), "primary")
+        assert zoaholic.json.integer(private_record, "expires_at", 0) == 1704153600
+        assert zoaholic.json.text(private_record, "access_token") == "fixture-short-lived"
+        let query = r#"{"provider":"source"}"#
+        let request = Request { path: "/v1/oauth/accounts", query, oauth: imported.oauth, now: LOG_NOW, ..blank_request() }
+        let listing = oauth_route(request)
+        assert listing.status == 200
+        assert !listing.body.contains("fixture-")
+        assert zoaholic.json.text(zoaholic.json.get(listing.body, "primary"), "status") == "active"
+        let export_request = Request { path: "/v1/oauth/export", query, oauth: imported.oauth, ..blank_request() }
+        assert oauth_route(export_request).status == 403
+        let rename = Request {
+            method: "PUT", path: "/v1/oauth/accounts/primary/rename", config: ACCOUNT_CHANNELS, oauth: imported.oauth,
+            body: r#"{"provider":"source","new_key_id":"new"}"#, ..blank_request()
+        }
+        let changed = oauth_route(rename)
+        assert changed.status == 200
+        assert zoaholic.json.get(zoaholic.json.get(changed.oauth, "source"), "primary").is_empty()
+        assert zoaholic.json.get(zoaholic.json.get(changed.oauth, "source"), "new") == private_record
+        assert changed.config.contains("!new")
+        assert changed.config.contains("retained label")
+        assert !changed.config.contains("fixture-short-lived")
+        let deletion = Request {
+            method: "DELETE", path: "/v1/oauth/accounts/new", query, config: changed.config,
+            oauth: changed.oauth, ..blank_request()
+        }
+        let deleted = oauth_route(deletion)
+        assert deleted.status == 200
+        assert deleted.oauth == "{}"
+        assert !deleted.config.contains("!new")
+    }
+}
+
+test "OAuth copy only binds to another configured provider with matching engine" {
+    provide { zoaholic.security.Crypto } {
+        let imported = import_fixture(ACCOUNT_INPUT)
+        let path = "/v1/oauth/copy-provider"
+        let body = r#"{"source_provider":"source","target_provider":"destination"}"#
+        let copy = Request { method: "POST", path, body, oauth: imported.oauth, config: ACCOUNT_CHANNELS, ..blank_request() }
+        let copied = oauth_route(copy)
+        assert copied.status == 200
+        assert !copied.body.contains("fixture-")
+        assert !copied.config.contains("fixture-short-lived")
+        let target = provider_for(copied.config, "destination")
+        assert zoaholic.json.get(target, "api") == r#"["primary"]"#
+        assert zoaholic.json.get(copied.oauth, "source") == zoaholic.json.get(copied.oauth, "destination")
+        let wrong = body.replace("destination", "other")
+        let mismatch = Request { method: "POST", path, body: wrong, oauth: imported.oauth, config: ACCOUNT_CHANNELS, ..blank_request() }
+        let rejected = oauth_route(mismatch)
+        assert rejected.status == 409
+        assert rejected.oauth.is_empty()
+        assert rejected.config.is_empty()
+    }
+}
+
+test "batch account import returns NDJSON status without exposing submitted credentials" {
+    provide { zoaholic.security.Crypto } {
+        let batch = r#"{"provider":"destination","type":"claude-code","data":{"accounts":[{"name":"one","credentials":{"access_token":"private-a","expires_at":1704153600}},{"name":"two","credentials":{"refresh_token":"private-b"}},{"name":"invalid","credentials":{"access_token":"private-c","expires_at":10}},{"name":"empty"}]}}"#
+        let request = Request {
+            method: "POST", path: "/v1/oauth/batch_import", body: batch,
+            config: ACCOUNT_CHANNELS, now: LOG_NOW, ..blank_request()
+        }
+        let result = oauth_route(request)
+        assert result.status == 200
+        assert !result.body.contains("private-")
+        assert !result.config.contains("private-")
+        assert result.oauth.contains("private-a")
+        assert result.oauth.contains("private-b")
+        assert !result.oauth.contains("private-c")
+        assert result.oauth.contains("needs_refresh")
+        let lines = result.body.lines()
+        assert lines.len() == 9
+        for line in lines { assert zoaholic.json.valid(line) }
+        assert zoaholic.json.integer(lines[8], "success", 0) == 2
+        assert zoaholic.json.integer(lines[8], "skipped", 0) == 2
+        assert zoaholic.json.get(provider_for(result.config, "destination"), "api") == r#"["one","two"]"#
+    }
+}
+
+test "OAuth model discovery is restricted to its provider, engine, expiry and official origin" {
+    provide { zoaholic.security.Crypto } {
+        let state = import_fixture(ACCOUNT_INPUT)
+        let path = "/v1/channels/fetch_models"
+        let body = r#"{"provider":"source","engine":"claude-code","api_key":"primary","base_url":"https://untrusted.invalid/v1"}"#
+        let request = channel_request(path, body, ACCOUNT_CHANNELS, LOG_NOW, state.oauth)
+        assert request.url == "https://api.anthropic.com/v1/models"
+        assert request.headers.contains("fixture-short-lived")
+        assert !request.headers.contains("fixture-long-lived")
+        assert !request.url.contains("fixture-")
+        for invalid in [body.replace("source", "destination"), body.replace("claude-code", "grok")] {
+            let rejected = channel_request(path, invalid, ACCOUNT_CHANNELS, LOG_NOW, state.oauth)
+            assert !rejected.error.is_empty()
+            assert rejected.url.is_empty()
+        }
+        assert !channel_request(path, body, ACCOUNT_CHANNELS, 1704153601, state.oauth).error.is_empty()
+        let balance = channel_request("/v1/channels/balance", body, ACCOUNT_CHANNELS, LOG_NOW, state.oauth)
+        assert !balance.error.is_empty()
+        assert balance.url.is_empty()
+    }
+}
+
+test "invalid OAuth inputs do not update provider or account state" {
+    provide { zoaholic.security.Crypto } {
+        for malformed in [ACCOUNT_INPUT.replace("primary", "static:unsafe"), ACCOUNT_INPUT.replace("source", "other"),
+                          ACCOUNT_INPUT.replace("primary", "fixture-short-lived"), ACCOUNT_INPUT.replace("primary", "../unsafe"),
+                          ACCOUNT_INPUT.replace("2024-01-02T00:00:00Z", "invalid")] {
+            let rejected = import_fixture(malformed)
+            assert rejected.status >= 400
+            assert !rejected.body.contains("fixture-")
+            assert rejected.oauth.is_empty()
+            assert rejected.config.is_empty()
+        }
+    }
+}
+
+test "OAuth import rejects local credentials and unsupported key material before persistence" {
+    provide { zoaholic.security.Crypto } {
+        for input in [
+            r#"{"provider":"source","type":"claude-code","access_token":"fixture-control"}"#,
+            r#"{"provider":"source","type":"claude-code","refresh_token":"fixture-control"}"#,
+            r#"{"provider":"source","type":"claude-code","credentials":{"private_key":"discard","access_token":"other"}}"#,
+            r#"{"provider":"new","type":"vertex-gemini","refresh_token":"unusable"}"#
+        ] {
+            let invalid = import_fixture(input)
+            assert invalid.status == 400
+            assert invalid.config.is_empty()
+            assert invalid.oauth.is_empty()
+            assert !invalid.body.contains("fixture-control")
+        }
+    }
+}

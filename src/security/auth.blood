@@ -1,0 +1,95 @@
+namespace zoaholic.security
+
+pub shareable extern service Crypto {
+    fn random(mut buf_out: [u8]) -> i32 = "zh_random"
+    priv fn hmac(key: [u8], message: [u8], mut digest: [u8]) -> i32 = "zh_hmac"
+    priv fn derive(pass: [u8], salt: [u8], iterations: u32, mut digest: [u8]) -> i32 = "zh_derive"
+    priv fn equal(a: [u8], b: [u8]) -> i32 = "zh_equal"
+}
+
+pub fn random_token() -> str needs { Crypto } {
+    let value = Vec.filled<u8>(32, 0)
+    if Crypto.random(mut value) == 1 { std.enc.base64_str(value, .UrlNoPad) } else { "" }
+}
+
+pub fn equal(a: str, b: str) -> bool needs { Crypto } {
+    Crypto.equal(a, b) == 1
+}
+
+priv fn valid_password(password: str) -> bool {
+    if password.is_empty() || password.len() > 1024 { return false }
+    let count: u64 = 0
+    for _ in password.chars() {
+        count += 1
+        if count > 256 { return false }
+    }
+    true
+}
+
+pub fn hash_password(password: str) -> str needs { Crypto } {
+    if !valid_password(password) { return "" }
+    let salt = Vec.filled<u8>(16, 0)
+    let digest = Vec.filled<u8>(32, 0)
+    if Crypto.random(mut salt) != 1 { return "" }
+    if Crypto.derive(password, salt, 600000, mut digest) != 1 { return "" }
+    let parts: Vec<str> = ["pbkdf2_sha256", "600000", std.enc.base64_str(salt, .Standard),
+                 std.enc.base64_str(digest, .Standard)]
+    std.text.join(parts, r"$")
+}
+
+pub fn verify_password(password: str, hash: str) -> bool needs { Crypto } {
+    if !valid_password(password) || hash.len() > 1024 { return false }
+    let parts = hash.split(r"$")
+    if parts.len() != 4 || parts[0] != "pbkdf2_sha256" { return false }
+    for c in parts[1].chars() {
+        if c < '0' || c > '9' { return false }
+    }
+    let iters = std.num.parse_u64(parts[1]) ?? return false
+    if iters == 0 || iters > 2_000_000 { return false }
+    let salt = std.enc.base64_decode_vec_with(parts[2], .Standard, .Strict) ?? return false
+    let expected = std.enc.base64_decode_vec_with(parts[3], .Standard, .Strict) ?? return false
+    if salt.is_empty() || expected.len() != 32 { return false }
+    let actual = Vec.filled<u8>(32, 0)
+    Crypto.derive(password, salt, iters.to_u32(), mut actual) == 1 &&
+        Crypto.equal(actual, expected) == 1
+}
+
+priv fn signing_key_ok(secret: str) -> bool {
+    !secret.trim().is_empty() && secret.trim() != "dev-insecure-jwt-secret"
+}
+
+priv fn signature(data: str, secret: str) -> str needs { Crypto } {
+    let mac = Vec.filled<u8>(32, 0)
+    if Crypto.hmac(secret, data, mut mac) != 1 { return "" }
+    std.enc.base64_str(mac, .UrlNoPad)
+}
+
+pub fn issue_jwt(username: str, secret: str, now: i64) -> str needs { Crypto } {
+    if !signing_key_ok(secret) || username.is_empty() || now < 0 || now > std.i64.MAX - 604800 { return "" }
+    let head = std.enc.base64_str(r#"{"alg":"HS256","typ":"JWT"}"#, .UrlNoPad)
+    let body = "{\"sub\":${zoaholic.json.quote(username)},\"role\":\"admin\",\"iat\":$now,\"exp\":${now + 604800}}"
+    let signed = "$head.${std.enc.base64_str(body, .UrlNoPad)}"
+    let tag = signature(signed, secret)
+    if tag.is_empty() { "" } else { "$signed.$tag" }
+}
+
+priv fn decode_part(part: str) -> str {
+    let bytes = std.enc.base64_decode_vec_with(part, .UrlNoPad, .Strict) ?? return ""
+    let raw = std.text.from_utf8(bytes) ?? return ""
+    if zoaholic.json.valid(raw) { raw } else { "" }
+}
+
+pub fn verify_jwt(token: str, username: str, secret: str, now: i64) -> bool needs { Crypto } {
+    if !signing_key_ok(secret) || username.is_empty() || token.len() > 8192 || now < 0 { return false }
+    let parts = token.split(".")
+    if parts.len() != 3 || parts[2].len() != 43 { return false }
+    let signed = "${parts[0]}.${parts[1]}"
+    if !equal(signature(signed, secret), parts[2]) { return false }
+    let header = decode_part(parts[0])
+    if zoaholic.json.text(header, "alg") != "HS256" { return false }
+    let claims = decode_part(parts[1])
+    zoaholic.json.text(claims, "role") == "admin" &&
+        zoaholic.json.text(claims, "sub") == username &&
+        zoaholic.json.integer(claims, "exp", 0) > now &&
+        zoaholic.json.integer(claims, "nbf", 0) <= now
+}

@@ -4,6 +4,7 @@ import { Loader2, ArrowUpCircle, Download, ExternalLink, Copy } from 'lucide-rea
 import { useAuthStore } from '../store/authStore';
 import Navigation from './Navigation';
 import { apiFetch } from '../lib/api';
+import type { ServerCapabilities } from '../lib/serverCapabilities';
 import { toastSuccess, toastError } from './Toast';
 import * as Dialog from '@radix-ui/react-dialog';
 
@@ -14,6 +15,7 @@ export default function Layout() {
   // Version & Update
   const [currentVersion, setCurrentVersion] = useState('');
   const [deployType, setDeployType] = useState('');
+  const [capabilities, setCapabilities] = useState<ServerCapabilities>({});
   const [gitInfo, setGitInfo] = useState<{commit?: string}>({});
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updating, setUpdating] = useState(false);
@@ -44,6 +46,8 @@ export default function Layout() {
           setCurrentVersion(data.version || '');
           setDeployType(data.deploy_type || '');
           setGitInfo(data.git || {});
+          setCapabilities(data.capabilities ?? {});
+          if (data.capabilities?.self_update === false) return;
         }
         // 静默检查更新
         const uRes = await apiFetch('/v1/system/check-update', { headers: { Authorization: `Bearer ${token}` } });
@@ -134,12 +138,13 @@ export default function Layout() {
     <div className="flex flex-col md:flex-row h-screen supports-[height:100dvh]:h-dvh bg-void text-foreground font-sans">
       <Navigation
         versionLabel={versionLabel} checkingUpdate={checkingUpdate}
+        managedUpdates={capabilities.self_update === false}
         onCheckUpdate={handleCheckUpdate} hasUpdate={hasUpdate} updateReturnFocus={updateReturnFocus}
       />
       {/* 保留 main 作为各页面的滚动容器，切换路由时重置滚动位置，折叠导航时保持不变。 */}
       <main key={pathname} className="flex-1 min-h-0 min-w-0 overflow-auto px-4 pb-4 pt-1 md:p-8">
         <div className={`${pathname === '/' || pathname === '/playground' ? 'max-w-[1520px]' : 'max-w-6xl'} mx-auto h-full`}>
-          <Outlet />
+          <Outlet context={capabilities} />
         </div>
       </main>
 

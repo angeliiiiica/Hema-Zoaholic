@@ -1,0 +1,133 @@
+namespace zoaholic.dialect
+
+/// Cumulative counts. Input includes cache hits and cache creation, output
+/// includes reasoning. The subsets must not be added again for billing.
+@derive(Copy, Eq, Default)
+pub struct Usage {
+    pub input: i64 = 0
+    pub output: i64 = 0
+    pub total: i64 = 0
+    pub cached: i64 = 0
+    pub creation: i64 = 0
+    pub reasoning: i64 = 0
+}
+
+priv fn tokens(n: Node) -> i64 {
+    // Even malicious counts cannot overflow when adding the separate
+    // Anthropic cache fields and Gemini thought counts.
+    std.num.clamp(n.integer(), 0i64, 9_007_199_254_740_991i64)
+}
+
+priv fn extract_usage(root: Node, source: str, previous: Usage) -> Usage {
+    let u = root.get("usage")
+    if source == "gemini" { u = root.either("usageMetadata", "usage_metadata") }
+    if source == "responses" && root.get("response").object() { u = root.get("response").get("usage") }
+    if source == "claude" && root.get("message").object() { u = root.get("message").get("usage") }
+    if !u.object() { return previous }
+    let counts = previous
+    let input = u.either("prompt_tokens", "input_tokens")
+    let output = u.either("completion_tokens", "output_tokens")
+    let total = u.get("total_tokens")
+    let cached = u.get("prompt_tokens_details").get("cached_tokens")
+    let creation = u.either("cache_creation_tokens", "cache_creation_input_tokens")
+    let reasoning = u.get("completion_tokens_details").get("reasoning_tokens")
+    if !cached.exists() { cached = u.get("input_tokens_details").get("cached_tokens") }
+    if !cached.exists() { cached = u.either("cached_tokens", "prompt_cache_hit_tokens") }
+    if !cached.exists() { cached = u.get("cache_read_input_tokens") }
+    if source == "responses" {
+        input = u.either("input_tokens", "prompt_tokens")
+        output = u.either("output_tokens", "completion_tokens")
+        let native = u.get("input_tokens_details").get("cached_tokens")
+        if native.exists() { cached = native }
+        reasoning = u.get("output_tokens_details").get("reasoning_tokens")
+    } else if source == "gemini" {
+        input = u.either("promptTokenCount", "prompt_token_count")
+        output = u.either("candidatesTokenCount", "candidates_token_count")
+        total = u.either("totalTokenCount", "total_token_count")
+        cached = u.either("cachedContentTokenCount", "cached_content_token_count")
+        reasoning = u.either("thoughtsTokenCount", "thoughts_token_count")
+    } else if source == "claude" {
+        input = u.get("input_tokens")
+        output = u.get("output_tokens")
+        cached = u.get("cache_read_input_tokens")
+    }
+    if cached.exists() { counts.cached = tokens(cached) }
+    if creation.exists() { counts.creation = tokens(creation) }
+    if reasoning.exists() { counts.reasoning = tokens(reasoning) }
+    if input.exists() { counts.input = tokens(input) }
+    if output.exists() { counts.output = tokens(output) }
+    if source == "claude" {
+        let uncached = if input.exists() { counts.input }
+            else { std.num.max(0i64, previous.input - previous.cached - previous.creation) }
+        counts.input = uncached + counts.cached + counts.creation
+    }
+    if source == "gemini" {
+        let visible = if output.exists() { counts.output }
+            else { std.num.max(0i64, previous.output - previous.reasoning) }
+        counts.output = visible + counts.reasoning
+    }
+    counts.total = tokens(total)
+    if counts.total == 0 { counts.total = counts.input + counts.output }
+    counts
+}
+
+/// Read usage from a complete native reply or one JSON event payload.
+pub fn usage(body: str, source: str) -> Usage {
+    let root = parse_json(body)
+    extract_usage(provider_payload(node(root), source), source, Usage {})
+}
+
+priv fn render_usage(u: Usage, target: str) -> std.json.Value {
+    if target == "gemini" {
+        let visible = std.num.max(0i64, u.output - u.reasoning)
+        return obj([
+            ("promptTokenCount", num(u.input)),
+            ("candidatesTokenCount", num(visible)),
+            ("thoughtsTokenCount", num(u.reasoning)),
+            ("totalTokenCount", num(u.total)),
+            ("cachedContentTokenCount", num(u.cached)),
+        ])
+    }
+    if target == "claude" {
+        let uncached = std.num.max(0i64, u.input - u.cached - u.creation)
+        return obj([
+            ("input_tokens", num(uncached)),
+            ("output_tokens", num(u.output)),
+            ("cache_read_input_tokens", num(u.cached)),
+            ("cache_creation_input_tokens", num(u.creation)),
+        ])
+    }
+    let is_response = target == "responses"
+    let prompt = if is_response { "input_tokens" } else { "prompt_tokens" }
+    let completion = if is_response { "output_tokens" } else { "completion_tokens" }
+    let fields: Vec<(str, std.json.Value)> = [
+        (prompt.clone(), num(u.input)), (completion.clone(), num(u.output)),
+        ("total_tokens", num(u.total)),
+        ("${prompt}_details", obj([("cached_tokens", num(u.cached))])),
+        ("${completion}_details", obj([("reasoning_tokens", num(u.reasoning))])),
+    ]
+    if u.creation > 0 { fields.push(("cache_creation_tokens", num(u.creation))) }
+    obj(move fields)
+}
+
+test "native cache and reasoning counts are each accounted once" {
+    let c = usage(r#"{"usage":{"input_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":5,"output_tokens":7}}"#, "claude")
+    assert c == Usage { input: 10, output: 7, cached: 5, creation: 3, total: 17 }
+    let end = parse_json(r#"{"type":"message_delta","usage":{"output_tokens":9}}"#)
+    let merged = extract_usage(node(end), "claude", c)
+    assert merged == Usage { input: 10, output: 9, cached: 5, creation: 3, total: 19 }
+    for kind in ["chat", "claude", "responses"] {
+        let body = obj([("usage", render_usage(merged, kind))]).encode()
+        assert usage(body, kind) == merged
+    }
+    let g = usage(r#"{"usageMetadata":{"promptTokenCount":"18","candidatesTokenCount":2,"thoughtsTokenCount":4,"cachedContentTokenCount":5}}"#, "gemini")
+    assert g == Usage { input: 18, output: 6, total: 24, cached: 5, reasoning: 4 }
+    assert usage(obj([("usageMetadata", render_usage(g, "gemini"))]).encode(), "gemini") == g
+}
+
+test "Responses native zero wins over provisional and Chat counts" {
+    let body = r#"{"usage":{"input_tokens":20,"prompt_tokens":10,"input_tokens_details":{"cached_tokens":0},"prompt_tokens_details":{"cached_tokens":7}}}"#
+    assert usage(body, "responses") == Usage { input: 20, total: 20 }
+    assert usage(body, "chat") == Usage { input: 10, total: 10, cached: 7 }
+    assert usage(r#"{"usage":{"prompt_tokens":-4,"completion_tokens":"bad"}}"#, "chat") == Usage {}
+}

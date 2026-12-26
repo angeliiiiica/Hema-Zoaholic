@@ -1,0 +1,193 @@
+namespace zoaholic.dialect
+
+// Gemini's function parameters accept an OpenAPI subset. Only descend into
+// schema positions, never remove a property whose *name* is e.g. "const".
+// Bound both nesting and fan-out when expanding local schema references.
+@derive(Copy)
+priv struct SchemaBudget {
+    nodes: u64 = 4096
+    ref_bytes: u64 = 1_048_576
+    exhausted: bool = false
+}
+
+priv fn schema_type(name: str) -> std.json.Value {
+    obj([("type", string(name))])
+}
+
+priv fn append_literal(mut values: Vec<str>, mut nullable: bool, value: Node) {
+    if !value.exists() { nullable = true; return }
+    let text = value.as_text()
+    if !values.contains(text) { values.push(text) }
+}
+
+priv fn literal_schema(mut values: Vec<str>, mut nullable: bool, n: Node) {
+    if n.get("const").present() { append_literal(mut values, mut nullable, n.get("const")) }
+    let options = n.get("enum")
+    for i in 0..options.count() { append_literal(mut values, mut nullable, options.at(i)) }
+}
+
+priv fn schema_fields(n: Node, kind: str, root: Node, depth: u64, refs: u64, mut budget: SchemaBudget) -> Vec<(str, std.json.Value)> {
+    let fields: Vec<(str, std.json.Value)> = [("type", string(kind))]
+    if kind == "object" {
+        let properties = n.get("properties")
+        let props: Vec<(str, std.json.Value)> = []
+        let required: Vec<std.json.Value> = []
+        let needed = n.get("required")
+        for name in properties.keys() {
+            let child = clean_schema(properties.get(name), root, depth + 1, refs, mut budget)
+            if budget.exhausted { break }
+            props.push((name.clone(), child))
+        }
+        for i in 0..needed.count() {
+            let name = needed.at(i).value()
+            if properties.get(name).present() { required.push(.Str(name)) }
+        }
+        if !props.is_empty() || properties.object() { fields.push(("properties", obj(move props))) }
+        if !required.is_empty() { fields.push(("required", list(move required))) }
+    } else if kind == "array" {
+        let child = n.get("items")
+        if child.array() { child = child.at(0) }
+        if !child.object() { child = n.get("prefixItems").at(0) }
+        let item = if child.object() { clean_schema(child, root, depth + 1, refs, mut budget) }
+            else { schema_type("string") }
+        fields.push(("items", item))
+    } else if kind == "string" || kind == "number" || kind == "integer" {
+        copy_field(mut fields, "format", n.get("format"))
+    }
+    fields
+}
+
+priv fn merged_schema(n: Node, root: Node, depth: u64, refs: u64, mut budget: SchemaBudget) -> std.json.Value {
+    let properties: Vec<(str, std.json.Value)> = []
+    let required: Vec<str> = []
+    let all = n.get("allOf")
+    for i in 0..=all.count() {
+        let current = if i == 0 { patch(n, ["allOf"], []) } else { all.at(i - 1).json() }
+        let clean = clean_schema(node(current), root, depth + 1, refs, mut budget)
+        if budget.exhausted { break }
+        let part = node(clean)
+        let props = part.get("properties")
+        for key in props.keys() {
+            let replaced = for pair in mut properties {
+                if pair.0 == key { pair.1 = props.get(key).json(); break true }
+            } else { false }
+            if !replaced { properties.push((key.clone(), props.get(key).json())) }
+        }
+        let needed = part.get("required")
+        for j in 0..needed.count() {
+            let key = needed.at(j).value()
+            if !required.contains(key) { required.push(key) }
+        }
+    }
+    let fields: Vec<(str, std.json.Value)> = [("type", .Str("object")), ("properties", obj(move properties))]
+    if !required.is_empty() { fields.push(("required", list(required.map { name => string(name) }))) }
+    copy_field(mut fields, "description", n.get("description"))
+    obj(move fields)
+}
+
+priv fn clean_schema(n: Node, root: Node, depth: u64, refs: u64, mut budget: SchemaBudget) -> std.json.Value {
+    if budget.nodes == 0 || depth > 40 { budget.exhausted = true; return .Null }
+    budget.nodes -= 1
+    let reference = n.text("$$ref")
+    if reference.starts_with("#/") {
+        if refs >= 2 { return schema_type("object") }
+        let path = reference.split("/")
+        if path.len() == 3 && (path[1] == "$$defs" || path[1] == "defs" || path[1] == "definitions") {
+            let target = root.get(path[1]).get(path[2])
+            if target.object() {
+                let cost = target.as_text().len()
+                if cost > budget.ref_bytes { budget.exhausted = true; return .Null }
+                budget.ref_bytes -= cost
+                let linked = clean_schema(target, root, depth + 1, refs + 1, mut budget)
+                if n.get("description").string() {
+                    return patch(node(linked), [], [("description", n.get("description").json())])
+                }
+                return linked
+            }
+        }
+        return schema_type("object")
+    }
+    if n.get("allOf").count() > 1 { return merged_schema(n, root, depth, refs, mut budget) }
+    let fields: Vec<(str, std.json.Value)> = []
+    let nullable = n.get("nullable").boolean()
+    let types: Vec<str> = []
+    let spec = n.get("type")
+    if spec.string() {
+        if spec.value() == "null" { nullable = true } else { types.push(spec.value().ascii_lower_str()) }
+    }
+    for i in 0..spec.count() {
+        let value = spec.at(i).value().ascii_lower_str()
+        if value == "null" || value.is_empty() { nullable = true }
+        else if !types.contains(value) { types.push(value) }
+    }
+    let literals: Vec<str> = []
+    literal_schema(mut literals, mut nullable, n)
+    let union = n.either("anyOf", "oneOf")
+    if !union.array() { union = n.get("allOf") }
+    let variants: Vec<std.json.Value> = []
+    let enum_union = true
+    let literal_values: Vec<str> = []
+    for i in 0..union.count() {
+        let branch = union.at(i)
+        if branch.text("type") == "null" || (branch.get("const").present() && !branch.get("const").exists()) {
+            nullable = true
+            continue
+        }
+        if branch.get("const").exists() || branch.get("enum").array() {
+            literal_schema(mut literal_values, mut nullable, branch)
+        } else { enum_union = false }
+        if !branch.get("type").present() && branch.get("required").array() && !branch.get("properties").object() { continue }
+        variants.push(clean_schema(branch, root, depth + 1, refs, mut budget))
+        if budget.exhausted { return .Null }
+    }
+    if enum_union && !literal_values.is_empty() { literals = literal_values }
+    if nullable { fields.push(("nullable", .Bool(true))) }
+    let description = n.text("description")
+    if n.get("default").present() {
+        if !description.is_empty() { description.push("\n") }
+        description.push("Default: ")
+        description.push(n.get("default").as_text())
+    }
+    if !description.is_empty() { fields.push(("description", .Str(description))) }
+    copy_field(mut fields, "title", n.get("title"))
+    if !literals.is_empty() {
+        fields.push(("type", .Str("string")))
+        fields.push(("enum", list(literals.map { value => string(value) })))
+    } else if types.len() > 1 {
+        let alternatives: Vec<std.json.Value> = []
+        for name in types { alternatives.push(obj(schema_fields(n, name, root, depth, refs, mut budget))) }
+        fields.push(("anyOf", list(move alternatives)))
+    } else if !types.is_empty() || n.get("properties").object() || n.get("items").present() {
+        let kind = if !types.is_empty() { types[0].clone() }
+            else if n.get("properties").object() { "object" } else { "array" }
+        fields.append_move(schema_fields(n, kind, root, depth, refs, mut budget))
+    } else if variants.len() > 1 {
+        fields.push(("anyOf", list(move variants)))
+    } else if variants.len() == 1 {
+        return patch(node(variants[0]), [], move fields)
+    } else {
+        fields.push(("type", .Str("string")))
+    }
+    obj(move fields)
+}
+
+priv fn gemini_schema(n: Node) -> std.json.Value {
+    let budget = SchemaBudget {}
+    let schema = clean_schema(n, n, 0, 0, mut budget)
+    if budget.exhausted { .Null } else { schema }
+}
+
+test "Gemini converts nullable unions, nested constraints, enums and local references" {
+    let input = parse_json(r##"{"type":"object","$defs":{"item":{"type":["null","number"]}},"properties":{"rows":{"type":["array","string","null"],"items":{"$ref":"#/$defs/item"}},"mode":{"anyOf":[{"const":"fast"},{"const":"full"}]},"id":{"type":"integer","enum":[1,2,null]},"empty":{"type":"array"}},"additionalProperties":false,"required":["rows","missing"]}"##)
+    let cleaned = gemini_schema(node(input))
+    let props = node(cleaned).get("properties")
+    assert props.get("rows").get("nullable").boolean()
+    assert props.get("rows").get("anyOf").at(0).get("items").get("nullable").boolean()
+    assert props.get("rows").get("anyOf").at(0).get("items").text("type") == "number"
+    assert props.get("mode").get("enum").at(1).value() == "full"
+    assert props.get("id").get("nullable").boolean()
+    assert props.get("id").get("enum").at(1).value() == "2"
+    assert props.get("empty").get("items").text("type") == "string"
+    assert node(cleaned).get("required").count() == 1
+    assert !cleaned.encode().contains("additionalProperties")
+}

@@ -1,0 +1,100 @@
+namespace zoaholic.dialect
+
+priv fn chat_chunk(s: Stream, move choices: Vec<std.json.Value>, include_usage: bool) -> str {
+    let fields: Vec<(str, std.json.Value)> = [
+        ("id", .Str(fallback(s.id, "chatcmpl-gateway"))), ("object", .Str("chat.completion.chunk")),
+        ("created", num(s.created)), ("model", string(s.model)), ("choices", list(move choices)),
+    ]
+    if include_usage { fields.push(("usage", render_usage(s.usage, "chat"))) }
+    sse("", obj(move fields))
+}
+
+priv fn emit_chat_delta(mut s: Stream, row: u64, move delta: std.json.Value, move reason: std.json.Value) {
+    let choice = obj([("index", index_num(s.rows[row].index)), ("delta", delta), ("finish_reason", reason)])
+    let frame = chat_chunk(s, [choice], false)
+    s.wire.push(frame)
+}
+
+priv fn start_chat(mut s: Stream, row: u64) {
+    if s.rows[row].started { return }
+    s.rows[row].started = true
+    emit_chat_delta(mut s, row, obj([("role", .Str("assistant"))]), .Null)
+}
+
+priv fn emit_chat_block(mut s: Stream, row: u64, b: Block) {
+    start_chat(mut s, row)
+    let delta: Vec<(str, std.json.Value)> = []
+    if b.kind == "text" { delta.push(("content", string(b.text))) }
+    else if b.kind == "thinking" { delta.push(("reasoning_content", string(b.text))) }
+    else if b.kind == "refusal" { delta.push(("refusal", string(b.text))) }
+    else { delta.push(("content", list([chat_media(b, false)]))) }
+    if !b.signature.is_empty() { delta.push(("thoughtSignature", string(b.signature))) }
+    emit_chat_delta(mut s, row, obj(move delta), .Null)
+}
+
+priv fn emit_chat_call(mut s: Stream, row: u64, pos: u64, b: Block, first: bool) {
+    start_chat(mut s, row)
+    let tool: Vec<(str, std.json.Value)> = [("index", index_num(pos))]
+    if first {
+        tool.push(("id", .Str(signed_id(b))))
+        tool.push(("type", .Str("function")))
+        if !b.signature.is_empty() {
+            tool.push(("extra_content", obj([("google", obj([("thoughtSignature", string(b.signature))]))])))
+        }
+    }
+    let f: Vec<(str, std.json.Value)> = [("arguments", string(b.text))]
+    if !b.name.is_empty() { f.push(("name", string(b.name))) }
+    tool.push(("function", obj(move f)))
+    emit_chat_delta(mut s, row, obj([("tool_calls", list([obj(move tool)]))]), .Null)
+}
+
+priv fn finish_chat(mut s: Stream) {
+    for i in 0..s.rows.len() {
+        start_chat(mut s, i)
+        // A Claude tool_use block with empty input may have no JSON
+        // deltas. Its assembled arguments must still be a valid object.
+        for pos in 0..s.rows[i].calls.len() {
+            let index = s.rows[i].calls[pos].index
+            if !s.rows[i].argument_deltas.contains(index) {
+                emit_chat_call(mut s, i, pos, Block { kind: "call", text: "{}" }, false)
+            }
+        }
+        let reason = render_reason(s.rows[i].reason, "chat")
+        emit_chat_delta(mut s, i, obj([]), .Str(reason))
+    }
+    if s.usage.total != 0 {
+        let frame = chat_chunk(s, [], true)
+        s.wire.push(frame)
+    }
+    s.wire.push("data: [DONE]\n\n")
+}
+
+priv fn gemini_chunk(s: Stream, move candidates: Vec<std.json.Value>, include_usage: bool) -> str {
+    let fields: Vec<(str, std.json.Value)> = [
+        ("modelVersion", string(s.model)), ("candidates", list(move candidates)),
+    ]
+    if !s.id.is_empty() { fields.push(("responseId", string(s.id))) }
+    if include_usage { fields.push(("usageMetadata", render_usage(s.usage, "gemini"))) }
+    sse("", obj(move fields))
+}
+
+priv fn emit_gemini_block(mut s: Stream, row: u64, b: Block) {
+    let content = obj([("role", .Str("model")), ("parts", list([gemini_part(b)]))])
+    let candidate = obj([("index", index_num(s.rows[row].index)), ("content", content)])
+    let frame = gemini_chunk(s, [candidate], false)
+    s.wire.push(frame)
+}
+
+priv fn finish_gemini(mut s: Stream) {
+    let candidates: Vec<std.json.Value> = []
+    for row in s.rows {
+        let parts = parts_json(row.calls, "gemini")
+        let content = obj([("role", .Str("model")), ("parts", parts)])
+        candidates.push(obj([
+            ("index", index_num(row.index)), ("content", content),
+            ("finishReason", .Str(render_reason(row.reason, "gemini"))),
+        ]))
+    }
+    let frame = gemini_chunk(s, move candidates, true)
+    s.wire.push(frame)
+}

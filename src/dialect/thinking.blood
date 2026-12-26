@@ -1,0 +1,77 @@
+namespace zoaholic.dialect
+
+// Legacy Claude prompting ends the assistant prefill with <thinking>.
+// Model text therefore starts inside the block, even when the provider
+// does not echo the opening tag. Keep state separate for each choice.
+priv struct Thinking {
+    beginning: bool = true
+    inside: bool = true
+    pending: str = ""
+}
+
+priv fn split_thinking(mut state: Thinking, text: str) -> Vec<Block> {
+    if text.is_empty() { return [] }
+    if !state.inside { return [Block { kind: "text", text: text.clone() }] }
+    let raw = std.mem.take(mut state.pending)
+    raw.push(text)
+    let lower = raw.ascii_lower_str()
+    let open = "<thinking>"
+    let close = "</thinking>"
+    let start: u64 = 0
+    if state.beginning {
+        if lower.starts_with(open) { start = open.len() }
+        else if open.starts_with(lower) { state.pending = raw; return [] }
+        state.beginning = false
+    }
+    let pieces: Vec<Block> = []
+    if std.text.find_sub_in(lower, start, lower.len(), close) is .Some(pos) {
+        if pos > start { pieces.push(Block { kind: "thinking", text: raw[start..pos].clone() }) }
+        let next = pos + close.len()
+        if next < raw.len() { pieces.push(Block { kind: "text", text: raw[next..raw.len()].clone() }) }
+        state.inside = false
+        return pieces
+    }
+    // Hold only a possible split marker, never a fixed number of UTF-8
+    // bytes. Ordinary tokens, including a single character, stream at once.
+    let keep = std.num.min(close.len() - 1, lower.len() - start)
+    while keep > 0 && !lower.ends_with(close[0..keep]) { keep -= 1 }
+    let end = raw.len() - keep
+    if keep > 0 { state.pending = raw[end..raw.len()].clone() }
+    if end > start { pieces.push(Block { kind: "thinking", text: raw[start..end].clone() }) }
+    pieces
+}
+
+priv fn process_prefill(mut reply: Reply) {
+    for row in mut reply.choices {
+        let state = Thinking {}
+        let blocks = std.mem.take(mut row.blocks)
+        for b in move blocks {
+            if b.kind == "text" || b.kind == "thinking" {
+                row.blocks.append_move(split_thinking(mut state, b.text))
+            } else { row.blocks.push(b) }
+        }
+        if !state.pending.is_empty() { row.blocks.push(Block { kind: "thinking", text: state.pending }) }
+    }
+}
+
+priv fn accept_block(mut s: Stream, index: u64, move b: Block) {
+    if s.done { return }
+    if !s.legacy_thinking || (b.kind != "text" && b.kind != "thinking") {
+        emit_block(mut s, index, move b)
+        return
+    }
+    let row = reserve_flow(mut s, index)
+    if s.done { return }
+    let parts = split_thinking(mut s.rows[row].thinking, b.text)
+    for part in move parts { emit_block(mut s, index, move part) }
+}
+
+priv fn finish_prefill(mut s: Stream) {
+    for i in 0..s.rows.len() {
+        let tail = std.mem.take(mut s.rows[i].thinking.pending)
+        if !tail.is_empty() {
+            let index = s.rows[i].index
+            emit_block(mut s, index, Block { kind: "thinking", text: tail })
+        }
+    }
+}

@@ -1,0 +1,68 @@
+namespace zoaholic.admin
+
+priv const SETUP_FIXTURE: str = r#"{"username":"console","password":"for-tests-only","confirm_password":"for-tests-only"}"#
+
+test "first setup creates separate credentials and login tokens expire" {
+    provide { zoaholic.security.Crypto } {
+        let req1 = Request { body: SETUP_FIXTURE, ..blank_request() }
+        let seed = setup(req1)
+        assert seed.status == 200
+        assert zoaholic.json.text(seed.body, "admin_api_key").starts_with("zk-")
+        assert !seed.body.contains("password_hash")
+        assert !seed.identity.contains("for-tests-only")
+        assert !seed.config.contains("for-tests-only")
+        assert !seed.config.contains("jwt_secret")
+        let req2 = Request { body: SETUP_FIXTURE, config: seed.config, identity: seed.identity, ..blank_request() }
+        assert setup(req2).status == 409
+        let result = login(SETUP_FIXTURE, seed.identity, 100)
+        assert result.status == 200
+        assert !result.body.contains("admin_api_key")
+        let token = zoaholic.json.text(result.body, "access_token")
+        assert valid_session(seed.identity, token, 101)
+        assert !valid_session(seed.identity, token, 604900)
+        assert login(r#"{"username":"console","password":"incorrect"}"#, seed.identity, 100).status == 403
+    }
+}
+
+test "recovery never overwrites an existing configuration anonymously" {
+    provide { zoaholic.security.Crypto } {
+        let old = r#"{"providers":[{"provider":"existing"}],"api_keys":[],"preferences":{"model_timeout":150}}"#
+        let req3 = Request { body: SETUP_FIXTURE, config: old, ..blank_request() }
+        assert setup(req3).status == 409
+        let req4 = Request { body: SETUP_FIXTURE, config: CONTROL_FIXTURE, ..blank_request() }
+        assert setup(req4).status == 403
+        let req5 = Request { body: SETUP_FIXTURE, token: "fixture-leaf", config: CONTROL_FIXTURE, ..blank_request() }
+        assert setup(req5).status == 403
+        let req6 = Request { body: SETUP_FIXTURE, token: "fixture-root", config: CONTROL_FIXTURE, ..blank_request() }
+        let recovered = setup(req6)
+        assert recovered.status == 200
+        assert recovered.config.is_empty()
+        assert !recovered.identity.is_empty()
+        let wrong = SETUP_FIXTURE.replace("for-tests-only", "incorrect")
+        let req7 = Request { body: wrong, config: old, identity: recovered.identity, ..blank_request() }
+        assert setup(req7).status == 403
+        let req8 = Request { body: SETUP_FIXTURE, config: old, identity: recovered.identity, ..blank_request() }
+        let rebuilt = setup(req8)
+        assert rebuilt.status == 200
+        assert rebuilt.identity.is_empty()
+        assert zoaholic.json.flag(rebuilt.body, "rebuilt_config", false)
+        assert zoaholic.json.get(rebuilt.config, "providers") == zoaholic.json.get(old, "providers")
+        assert zoaholic.json.get(rebuilt.config, "preferences") == zoaholic.json.get(old, "preferences")
+        assert explicit_admin(rebuilt.config, zoaholic.json.text(rebuilt.body, "admin_api_key"), "")
+    }
+}
+
+test "malformed setup credentials do not create any account" {
+    provide { zoaholic.security.Crypto } {
+        for body in [r#"{"username":" ","password":"123456","confirm_password":"123456"}"#,
+                     r#"{"username":"a","password":"12345","confirm_password":"12345"}"#,
+                     r#"{"username":"a","password":123456,"confirm_password":123456}"#,
+                     r#"{"username":"a","password":"123456","confirm_password":"123457"}"#] {
+            let req9 = Request { body: body, ..blank_request() }
+            let result = setup(req9)
+            assert result.status >= 400
+            assert result.config.is_empty()
+            assert result.identity.is_empty()
+        }
+    }
+}

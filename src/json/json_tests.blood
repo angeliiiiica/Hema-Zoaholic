@@ -1,0 +1,29 @@
+namespace zoaholic.json
+
+test "escaped names and typed members survive an edit" {
+    let s = r#"{"a\u0022b":"猫","list":[true,{"k":3},null],"n":1.75,"ok":false}"#
+    assert valid(s)
+    assert text(s, "a\"b") == "猫"
+    assert !flag(s, "ok", true)
+    assert number(s, "n", 0.0) == 1.75
+    assert integer(s, "n", 7) == 7
+    let xs = items(get(s, "list"))
+    assert xs.len() == 3
+    assert integer(xs[1], "k", -1) == 3
+    let edited = merge(remove(s, "ok"), r#"{"n":null,"extra":"yes"}"#)
+    assert get(edited, "n") == "null"
+    assert get(edited, "ok") == ""
+    assert text(edited, "extra") == "yes"
+    assert get(edited, "list") == array(xs)
+}
+
+test "JSON boundary rejects trailing bytes, lone surrogates and hidden duplicates" {
+    assert valid("{}")
+    assert valid(" []\n")
+    assert !valid("")
+    assert !valid("null null")
+    assert !valid(r#"{"list":[{"key":2,"k\u0065y":3}]}"#)
+    assert !valid(r#""\udfff""#)
+    assert fields("{\"k\":5,").is_empty()
+    assert items("[1,2").is_empty()
+}

@@ -1,0 +1,175 @@
+namespace zoaholic.admin
+
+/// The host serializes setup and configuration updates. It must commit all
+/// nonempty replacement documents before sending a successful reply.
+pub struct Reply {
+    pub status: i32 = 200
+    pub body: str = "{}"
+    pub config: str = ""
+    pub identity: str = ""
+    pub logs: str = ""
+    pub oauth: str = ""
+    pub exchange: Option<Exchange> = .None
+}
+
+priv fn problem(code: i32, detail: str) -> Reply {
+    Reply { status: code, body: "{\"detail\":${zoaholic.json.quote(detail)}}" }
+}
+
+priv fn ok(move body: str) -> Reply { Reply { body } }
+
+priv fn contains_control(value: str) -> bool {
+    for c in value.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return true }
+    }
+    false
+}
+
+priv fn credential_valid(value: str) -> bool {
+    if value.is_empty() || value.len() > 8192 || contains_control(value) { return false }
+    !value.contains(" ") && !value.contains(",")
+}
+
+priv fn object_valid(raw: str) -> bool {
+    raw.trim().starts_with("{") && zoaholic.json.valid(raw)
+}
+
+priv fn present(raw: str) -> bool { !raw.is_empty() && raw != "null" }
+
+priv fn credentials_match(identity: str, username: str, password: str) -> bool needs { zoaholic.security.Crypto } {
+    // Perform the password check regardless of which username was submitted.
+    let matches = zoaholic.security.verify_password(password, zoaholic.json.text(identity, "password_hash"))
+    zoaholic.security.equal(username, zoaholic.json.text(identity, "username")) && matches
+}
+
+priv fn explicit_admin(config: str, token: str, ip: str) -> bool {
+    if !credential_valid(token) { return false }
+    let access = zoaholic.routing.authenticate(config, token, ip)
+    access.status == 200 && access.admin
+}
+
+priv fn valid_session(identity: str, token: str, now: i64) -> bool needs { zoaholic.security.Crypto } {
+    if !credential_valid(token) || !token.contains(".") { return false }
+    let username = zoaholic.json.text(identity, "username")
+    let secret = zoaholic.json.text(identity, "jwt_secret")
+    !username.is_empty() && !secret.is_empty() && zoaholic.security.verify_jwt(token, username, secret, now)
+}
+
+@derive(std.Json)
+priv struct SetupStatus {
+    needs_setup: bool
+    has_config: bool
+    has_admin_user: bool
+    database_enabled: bool = true
+    config_storage: str = "database"
+    requires_admin_key: bool
+    requires_existing_password: bool
+    blocked_reason: str = ""
+}
+
+priv fn setup_state(config: str, identity: str) -> SetupStatus {
+    let has_admin = !identity.trim().is_empty() && !zoaholic.json.fields(identity).is_empty()
+    let keys = !zoaholic.json.items(zoaholic.json.get(config, "api_keys")).is_empty()
+    let providers = !zoaholic.json.items(zoaholic.json.get(config, "providers")).is_empty()
+    let existing = keys || providers
+    let reason = if !has_admin && !keys && providers {
+        "Existing configuration cannot be replaced anonymously. Add an explicit administrator API key to recover it."
+    } else { "" }
+    SetupStatus {
+        needs_setup: !has_admin || !keys,
+        has_config: existing,
+        has_admin_user: has_admin,
+        requires_admin_key: !has_admin && keys,
+        requires_existing_password: has_admin && !keys,
+        blocked_reason: reason
+    }
+}
+
+priv fn valid_login_fields(username: str, password: str) -> bool {
+    if username.is_empty() || username.len() > 256 || std.text.char_count(username) > 64 || contains_control(username) {
+        return false
+    }
+    if password.len() > 1024 || password.contains("\0") { return false }
+    let n = std.text.char_count(password)
+    n >= 6 && n <= 256
+}
+
+priv fn login(body: str, identity: str, now: i64) -> Reply needs { zoaholic.security.Crypto } {
+    if !object_valid(body) { return problem(400, "Expected a JSON object") }
+    let username = zoaholic.json.text(body, "username")
+    let password = zoaholic.json.text(body, "password")
+    if !valid_login_fields(username, password) { return problem(422, "Invalid username or password length") }
+    if zoaholic.json.text(identity, "username").is_empty() {
+        return problem(404, "Admin user not initialized. Please visit /setup.")
+    }
+    if !credentials_match(identity, username, password) {
+        return problem(403, "Invalid username or password")
+    }
+    let secret = zoaholic.json.text(identity, "jwt_secret")
+    if secret.is_empty() { return problem(503, "Session signing is unavailable") }
+    let token = zoaholic.security.issue_jwt(username, secret, now)
+    if token.is_empty() { return problem(503, "Session signing is unavailable") }
+    ok("{\"access_token\":${zoaholic.json.quote(token)},\"token_type\":\"Bearer\",\"role\":\"admin\"}")
+}
+
+priv fn generated_key() -> str needs { zoaholic.security.Crypto } {
+    let random = zoaholic.security.random_token()
+    if random.is_empty() { return "" }
+    "zk-$random"
+}
+
+priv fn setup(request: Request) -> Reply needs { zoaholic.security.Crypto } {
+    let body = request.body
+    let token = request.token
+    let ip = request.client_ip
+    let config = request.config
+    let identity = request.identity
+    let status = setup_state(config, identity)
+    if !status.needs_setup { return problem(409, "Already initialized") }
+    if !status.blocked_reason.is_empty() { return problem(409, status.blocked_reason) }
+    if !object_valid(body) { return problem(400, "Expected a JSON object") }
+    let username = zoaholic.json.text(body, "username").trim()
+    let password = zoaholic.json.text(body, "password")
+    if !valid_login_fields(username, password) { return problem(422, "Invalid username or password length") }
+    if password != zoaholic.json.text(body, "confirm_password") {
+        return problem(400, "Passwords do not match")
+    }
+    if status.requires_admin_key && !explicit_admin(config, token, ip) {
+        return problem(403, "An explicitly configured administrator API Key is required")
+    }
+    if status.requires_existing_password && !credentials_match(identity, username, password) {
+        return problem(403, "Existing administrator credentials are required")
+    }
+    let result = Reply {}
+    let key = token.clone()
+    if !status.requires_admin_key {
+        key = zoaholic.json.text(body, "admin_api_key").trim()
+        if key.is_empty() { key = generated_key() }
+        if key.is_empty() { return problem(503, "Randomness unavailable") }
+        if !credential_valid(key) { return problem(400, "Invalid administrator API key") }
+        // Rebuild just the missing key list. An existing administrator may
+        // already have channels and preferences in the imported document.
+        let keys = "[{\"api\":${zoaholic.json.quote(key)},\"role\":\"admin\",\"model\":[\"all\"]}]"
+        let seed = zoaholic.json.set(config, "api_keys", keys)
+        if zoaholic.json.get(seed, "providers").is_empty() { seed = zoaholic.json.set(seed, "providers", "[]") }
+        if zoaholic.json.get(seed, "preferences").is_empty() { seed = zoaholic.json.set(seed, "preferences", "{}") }
+        let normalized = zoaholic.routing.normalize(seed)
+        let error = zoaholic.routing.validate(normalized)
+        if !error.is_empty() { return problem(400, error) }
+        result.config = move normalized
+    }
+    if !status.has_admin_user {
+        let hash = zoaholic.security.hash_password(password)
+        let secret = zoaholic.security.random_token()
+        if hash.is_empty() || secret.is_empty() { return problem(503, "Cannot create administrator account") }
+        let writer = std.json.Writer.new()
+        writer.begin_object()
+        writer.field_str("username", username)
+        writer.field_str("password_hash", hash)
+        writer.field_str("jwt_secret", secret)
+        writer.end_object()
+        result.identity = writer.finish()
+    }
+    result.body = "{\"admin_api_key\":${zoaholic.json.quote(key)},\"rebuilt_config\":${status.requires_existing_password},\"config_backup_path\":null}"
+    result
+}

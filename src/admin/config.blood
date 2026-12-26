@@ -1,0 +1,234 @@
+namespace zoaholic.admin
+
+/// Keep runtime-only fields out of configuration views and updates.
+priv fn public_fields(item: str) -> str {
+    let entries: Vec<zoaholic.json.Field> = []
+    for field in move zoaholic.json.fields(item) {
+        if field.key.starts_with("_") { continue }
+        entries.push(move field)
+    }
+    zoaholic.json.object(entries)
+}
+
+priv fn cleaned_config(config: str) -> str {
+    let clean = public_fields(config)
+    for section in ["providers", "api_keys"] {
+        let entries: Vec<str> = []
+        for item in zoaholic.json.items(zoaholic.json.get(config, section)) {
+            if section == "providers" && zoaholic.json.flag(item, "_is_sub_channel", false) { continue }
+            entries.push(public_fields(item))
+        }
+        clean = zoaholic.json.set(clean, section, zoaholic.json.array(entries))
+    }
+    clean
+}
+
+priv fn config_view(config: str, timeouts: zoaholic.routing.Timeouts = zoaholic.routing.Timeouts {}) -> Reply {
+    let keys = zoaholic.routing.effective_keys(config)
+    let defaults = std.json.encode(timeouts)
+    ok("{\"api_config\":${cleaned_config(config)},\"effective_keys\":$keys,\"timeout_defaults\":$defaults}")
+}
+
+priv fn save_candidate(candidate: str, move reply: Reply) -> Reply {
+    let normalized = zoaholic.routing.normalize(candidate)
+    let validation = zoaholic.routing.validate(normalized)
+    if !validation.is_empty() { return problem(400, validation) }
+    reply.config = move normalized
+    move reply
+}
+
+priv fn provider_index(providers: Vec<str>, name: str) -> u64 {
+    for i in 0..providers.len() {
+        if zoaholic.json.text(providers[i], "provider") == name { return i }
+    }
+    providers.len()
+}
+
+/// A provider PUT replaces the whole record. Omitted or null credentials
+/// and models retain the current values so the editor can save partial forms.
+priv fn replace_provider(previous: str, incoming: str) -> str {
+    let item = public_fields(incoming)
+    for key in ["api", "model"] {
+        if !present(zoaholic.json.get(item, key)) {
+            let old = zoaholic.json.get(previous, key)
+            if present(old) { item = zoaholic.json.set(item, key, old) }
+        }
+    }
+    // Imported Bedrock configurations may store signing credentials as
+    // separate fields. Preserve them during a normal editor save, unless
+    // the operator changes the endpoint, engine or key selection.
+    if zoaholic.json.text(previous, "engine") == "aws" && zoaholic.json.text(item, "engine") == "aws" &&
+       zoaholic.json.text(previous, "base_url") == zoaholic.json.text(item, "base_url") &&
+       key_candidates(zoaholic.json.get(previous, "api")) == key_candidates(zoaholic.json.get(item, "api")) {
+        for key in ["aws_access_key", "aws_secret_key", "aws_session_token"] {
+            let old = zoaholic.json.get(previous, key)
+            if present(old) && zoaholic.json.get(item, key).is_empty() { item = zoaholic.json.set(item, key, old) }
+        }
+    }
+    item
+}
+
+priv fn provider_route(request: Request) -> Reply {
+    let method = request.method
+    let path = request.path
+    let body = request.body
+    let config = request.config
+    let create = path == "/v1/providers"
+    if (create && method != "POST") || (!create && method != "GET" && method != "PUT" && method != "DELETE") {
+        return problem(405, "Method not allowed")
+    }
+    let providers = zoaholic.json.items(zoaholic.json.get(config, "providers"))
+    let id = if create { zoaholic.json.text(body, "provider") } else { std.text.strip_prefix(path, "/v1/providers/") ?? "" }
+    let index = provider_index(providers, id)
+    if !create && index == providers.len() { return problem(404, "Provider not found") }
+    if method == "GET" { return ok("{\"provider\":${public_fields(providers[index])}}") }
+    let action = "deleted"
+    if method == "DELETE" {
+        let kept: Vec<str> = []
+        for i in 0..providers.len() {
+            if i != index { kept.push(providers[i].clone()) }
+        }
+        providers = move kept
+    } else {
+        if !object_valid(body) { return problem(400, "Expected a JSON object") }
+        let name = zoaholic.json.text(body, "provider")
+        if name.trim().is_empty() || contains_control(name) { return problem(400, "Provider name is required") }
+        let collision = provider_index(providers, name)
+        if collision < providers.len() && (create || collision != index) { return problem(409, "Provider already exists") }
+        if create {
+            providers.push(public_fields(body))
+            action = "created"
+        } else {
+            let replacement = replace_provider(providers[index], body)
+            providers[index] = move replacement
+            action = "updated"
+        }
+    }
+    let candidate = zoaholic.json.set(config, "providers", zoaholic.json.array(providers))
+    let result = Reply {
+        status: if create { 201 } else { 200 },
+        body: "{\"message\":\"Provider $action\",\"provider_id\":${zoaholic.json.quote(id)}}"
+    }
+    save_candidate(candidate, move result)
+}
+
+/// For large configurations a short list is an upsert, unless replace_all
+/// was explicit. Reject ambiguous bulk removals before changing any section.
+priv fn update_list(config: str, patch: str, section: str, replace: bool) -> Reply {
+    let input = zoaholic.json.get(patch, section)
+    if !input.starts_with("[") { return problem(400, "$section must be an array") }
+    let previous = zoaholic.json.items(zoaholic.json.get(config, section))
+    let incoming = zoaholic.json.items(input)
+    let providers = section == "providers"
+    let lookup = if providers { "provider" } else { "api" }
+    let minimum: u64 = if providers { 5 } else { 2 }
+    let maximum: u64 = if providers { 10 } else { 2 }
+    let partial = !replace && previous.len() > minimum && incoming.len() + 1 < previous.len()
+    if partial && (incoming.is_empty() || incoming.len() > maximum) {
+        return problem(400, "Refusing to shrink $section without replace_all=true")
+    }
+    let prior = Map.new<str, u64>()
+    for i in 0..previous.len() {
+        prior.insert(zoaholic.json.text(previous[i], lookup).trim(), i)
+    }
+    let next: Vec<str> = if partial { previous.clone() } else { [] }
+    let seen = Set.new<str>()
+    for entry in incoming {
+        let name = zoaholic.json.text(entry, lookup).trim()
+        if !entry.starts_with("{") || name.is_empty() || !seen.insert(name.clone()) {
+            return problem(400, "Invalid or duplicate entry in $section")
+        }
+        let item = public_fields(entry)
+        if !providers { item = zoaholic.json.set(item, "api", zoaholic.json.quote(name)) }
+        if prior.lookup(name) is .Some(i) {
+            if providers && partial { item = replace_provider(previous[i], item) }
+            if !providers {
+                let previous_id = zoaholic.json.text(previous[i], "id")
+                let id = zoaholic.json.text(item, "id")
+                if !previous_id.is_empty() {
+                    if !id.is_empty() && id != previous_id { return problem(400, "An existing Key ID cannot be replaced") }
+                    item = zoaholic.json.set(item, "id", zoaholic.json.quote(previous_id))
+                }
+            }
+            if partial {
+                next[i] = move item
+                continue
+            }
+        }
+        next.push(move item)
+    }
+    if !providers {
+        let ids = Set.new<str>()
+        for entry in next { let _ = ids.insert(zoaholic.json.text(entry, "id")) }
+        for entry in previous {
+            let parent = zoaholic.json.text(entry, "parent_id")
+            if !parent.is_empty() && !ids.contains(parent) {
+                return problem(400, "Move or delete child Keys before deleting their parent")
+            }
+        }
+    }
+    Reply { config: zoaholic.json.set(config, section, zoaholic.json.array(next)) }
+}
+
+priv fn update_config(body: str, config: str) -> Reply {
+    if !object_valid(body) { return problem(400, "Expected a JSON object") }
+    let replace = zoaholic.json.flag(body, "replace_all", false) || zoaholic.json.flag(body, "force_shrink", false)
+    let candidate = cleaned_config(config)
+    let changed = false
+    for section in ["providers", "api_keys"] {
+        if zoaholic.json.get(body, section).is_empty() { continue }
+        let result = update_list(candidate, body, section, replace)
+        if result.status != 200 { return result }
+        candidate = move result.config
+        changed = true
+    }
+    let blocked = zoaholic.json.get(body, "ip_blacklist")
+    if !blocked.is_empty() {
+        candidate = zoaholic.json.set(candidate, "ip_blacklist", blocked)
+        changed = true
+    }
+    let prefs = zoaholic.json.get(body, "preferences")
+    if !prefs.is_empty() {
+        if !prefs.starts_with("{") { return problem(400, "preferences must be an object") }
+        let merged = zoaholic.json.get(candidate, "preferences")
+        if !present(merged) { merged = "{}" }
+        for pair in zoaholic.json.fields(prefs) {
+            let value = if pair.value == "null" { "" } else { pair.value.clone() }
+            merged = zoaholic.json.set(merged, pair.key, value)
+        }
+        candidate = zoaholic.json.set(candidate, "preferences", merged)
+        changed = true
+    }
+    if !changed { return problem(400, "No updatable sections provided") }
+    save_candidate(candidate, ok(r#"{"message":"API config updated","persisted":{"save_to_file":false,"save_to_db":true,"api_yaml_path":null}}"#))
+}
+
+priv fn add_credits(query: str, config: str, now: i64) -> Reply {
+    let api = zoaholic.json.text(query, "paid_key")
+    let amount = std.num.parse_f64(zoaholic.json.text(query, "amount")) ?? 0.0
+    if api.is_empty() || !std.f64.is_finite(amount) || amount <= 0.0 {
+        return problem(400, "A paid key and a positive amount are required")
+    }
+    let keys = zoaholic.json.items(zoaholic.json.get(config, "api_keys"))
+    let credits = 0.0
+    let enabled = false
+    for item in mut keys {
+        if zoaholic.json.text(item, "api") != api { continue }
+        let prefs = zoaholic.json.get(item, "preferences")
+        let current = zoaholic.json.number(prefs, "credits", -1.0)
+        if current < 0.0 { break }
+        credits = current + amount
+        if !std.f64.is_finite(credits) { return problem(400, "Amount is out of range") }
+        prefs = zoaholic.json.set(prefs, "credits", std.json.encode(credits))
+        if !present(zoaholic.json.get(prefs, "created_at")) {
+            let date = std.time.format_rfc3339(std.time.Timestamp { ns: now * 1_000_000_000 })
+            prefs = zoaholic.json.set(prefs, "created_at", zoaholic.json.quote(date))
+        }
+        enabled = zoaholic.json.flag(item, "enabled", true)
+        item = zoaholic.json.set(item, "preferences", prefs)
+        break
+    }
+    if credits <= 0.0 { return problem(404, "Paid API key not found") }
+    let candidate = zoaholic.json.set(config, "api_keys", zoaholic.json.array(keys))
+    save_candidate(candidate, ok("{\"message\":\"Credits updated\",\"paid_key\":${zoaholic.json.quote(api)},\"new_credits\":${std.json.encode(credits)},\"enabled\":$enabled}"))
+}

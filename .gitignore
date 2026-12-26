@@ -98,3 +98,9 @@ test/*
 !test/test_*.py
 !frontend/test/
 !frontend/test/**
+
+# Blood toolchain, native output, runtime state
+.blood/
+target/
+
+*.db.lock

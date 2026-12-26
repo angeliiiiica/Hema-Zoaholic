@@ -1,0 +1,292 @@
+namespace zoaholic.admin
+
+priv const LAST_SECOND: i64 = 9_223_372_036
+
+priv fn iso_time(epoch: i64) -> str {
+    let n = std.num.clamp(epoch, -LAST_SECOND, LAST_SECOND)
+    std.time.format_rfc3339(std.time.Timestamp { ns: n * 1_000_000_000 })
+}
+
+priv fn parse_time(raw: str) -> Option<i64> {
+    let text = raw.trim()
+    if text.is_empty() || text.len() > 64 || !std.text.is_ascii(text) { return .None }
+    if (try std.num.parse_f64(text)).ok() is .Some(n) && std.f64.is_finite(n) &&
+       n >= -LAST_SECOND.to_f64() && n <= LAST_SECOND.to_f64() { return .Some(n.to_i64()) }
+    let normalized = text.replace(" ", "T")
+    if normalized.len() == 10 { normalized.push("T00:00:00Z") }
+    if normalized.len() >= 16 && !normalized.ends_with("Z") {
+        let tail = normalized[11..normalized.len()]
+        if !tail.contains("+") && !tail.contains("-") {
+            if normalized.len() == 16 { normalized.push(":00") }
+            normalized.push("Z")
+        }
+    }
+    let timestamp = std.time.parse_rfc3339(normalized) ?? return .None
+    .Some(timestamp.ns / 1_000_000_000)
+}
+
+priv fn param(query: str, name: str) -> str {
+    let raw = zoaholic.json.get(query, name)
+    if !present(raw) { return "" }
+    if raw.starts_with("\"") { zoaholic.json.unquote(raw) } else { raw }
+}
+
+priv fn param_int(query: str, name: str, default_value: i64) -> i64 {
+    let raw = param(query, name)
+    if raw.is_empty() { default_value } else { std.num.parse_i64(raw) ?? std.i64.MIN }
+}
+
+priv fn csv_list(query: str, name: str) -> Vec<str> {
+    let result: Vec<str> = []
+    for part in param(query, name).split(",") {
+        let value = part.trim()
+        if !value.is_empty() { result.push(move value) }
+    }
+    result
+}
+
+@derive(Copy)
+priv struct Window {
+    start: i64
+    end: i64
+    hours: i64
+    step: i64
+}
+
+priv fn date_range(query: str, now: i64, default_hours: i64) -> Option<Window> {
+    let hours = param_int(query, "hours", default_hours)
+    let start_text = param(query, "start_datetime")
+    let end_text = param(query, "end_datetime")
+    if hours < 1 || hours > 8760 { return .None }
+    let days = param_int(query, "last_n_days", 0)
+    if !param(query, "last_n_days").is_empty() {
+        if !start_text.is_empty() || !end_text.is_empty() || days < 1 || days > 3650 { return .None }
+        hours = days * 24
+    }
+    let start = if start_text.is_empty() { now - hours * 3600 } else { parse_time(start_text) ?? return .None }
+    let end = if end_text.is_empty() { now } else { parse_time(end_text) ?? return .None }
+    if start > end { return .None }
+    let granularity = param(query, "granularity")
+    if !granularity.is_empty() && granularity != "hour" && granularity != "day" { return .None }
+    let day = granularity == "day" || (granularity.is_empty() && end - start > 48 * 3600)
+    .Some(Window { start, end, hours, step: if day { 86400 } else { 3600 } })
+}
+
+priv fn window_fields(range: Window) -> str {
+    let granularity = if range.step == 3600 { "hour" } else { "day" }
+    "{\"start_datetime\":\"${iso_time(range.start)}\",\"end_datetime\":\"${iso_time(range.end)}\",\"granularity\":\"$granularity\",\"hours\":${range.hours}}"
+}
+
+priv fn key_hash(value: str) -> str {
+    let digest = std.enc.hex_32(std.crypto.sha256(value))
+    digest[0..16].clone()
+}
+
+priv struct KeyMeta {
+    hash: str
+    prefix: str
+    name: str
+    group: str
+}
+
+priv fn key_metadata(config: str) -> Map<str, KeyMeta> {
+    let result = Map.new<str, KeyMeta>()
+    for key in zoaholic.json.items(zoaholic.json.get(config, "api_keys")) {
+        let api = zoaholic.json.text(key, "api")
+        let id = zoaholic.json.text(key, "id")
+        if id.is_empty() || api.is_empty() { continue }
+        let prefs = zoaholic.json.get(key, "preferences")
+        let name = fallback(zoaholic.json.text(key, "name"), zoaholic.json.text(prefs, "name"))
+        let group = fallback(zoaholic.json.text(key, "group"), zoaholic.json.text(prefs, "group"))
+        if name == api { name = "" }
+        if group == api { group = "" }
+        let prefix = if api.len() > 11 && std.text.is_ascii(api) { "${api[0..8]}***" } else { "***" }
+        result.insert(move id, KeyMeta { hash: key_hash(api), prefix, name, group })
+    }
+    result
+}
+
+priv struct Hop {
+    provider: str
+    upstream_index: i64
+    legacy: bool
+    latency: i64
+    success: bool
+    status: i64
+}
+
+priv struct Sample {
+    id: i64
+    time: i64
+    endpoint: str
+    provider: str
+    provider_id: str
+    upstream_index: i64
+    model: str
+    upstream_model: str
+    stream: bool
+    key: str
+    ancestors: Vec<str>
+    name: str
+    group: str
+    ip: str
+    status: i64
+    success: bool
+    flagged: bool
+    prompt: i64
+    completion: i64
+    total: i64
+    reasoning: i64
+    cached: i64
+    created: i64
+    input_price: f64
+    output_price: f64
+    cost: f64
+    elapsed: f64
+    first: f64
+    retries: i64
+    hops: Vec<Hop>
+}
+
+priv struct History {
+    rows: Vec<Sample> = []
+    meta: Map<str, KeyMeta>
+    valid: bool = true
+}
+
+priv fn node_text(node: std.json.DocNode, key: str) -> str {
+    let field = node.get(key) ?? return ""
+    field.as_str() ?? ""
+}
+
+priv fn node_int(node: std.json.DocNode, key: str, default_value: i64 = 0) -> i64 {
+    let field = node.get(key) ?? return default_value
+    field.as_i64() ?? default_value
+}
+
+priv fn node_flag(node: std.json.DocNode, key: str, default_value: bool) -> bool {
+    let field = node.get(key) ?? return default_value
+    field.as_bool() ?? default_value
+}
+
+priv fn node_float(node: std.json.DocNode, key: str, default_value: f64 = 0.0) -> f64 {
+    let field = node.get(key) ?? return default_value
+    let n = field.as_f64() ?? return default_value
+    if !std.f64.is_finite(n) || n < 0.0 || n > 1e40 { default_value } else { n }
+}
+
+priv fn read_hops(node: std.json.DocNode) -> Vec<Hop> {
+    let hops: Vec<Hop> = []
+    if !node.is_array() { return hops }
+    let iter = node.elems()
+    while iter.next(node) is .Some(entry) {
+        let provider = node_text(entry, "provider")
+        if provider.is_empty() { continue }
+        let status = node_int(entry, "status_code")
+        let success = node_flag(entry, "success", status >= 200 && status < 400)
+        hops.push(Hop {
+            provider, status, success, upstream_index: node_int(entry, "provider_key_index", -1),
+            legacy: entry.get("provider_key_index").is_none(),
+            latency: node_int(entry, "latency_ms", -1)
+        })
+    }
+    hops
+}
+
+priv fn retry_hops(node: std.json.DocNode, now: i64) -> Vec<Hop> {
+    if node_int(node, "raw_data_expires_at", LAST_SECOND) < now { return [] }
+    let data = node.get("retry_path") ?? return []
+    if data.is_str() {
+        let raw = data.as_str() ?? return []
+        let doc = std.json.Doc.parse(raw) ?? return []
+        return read_hops(doc.root())
+    }
+    read_hops(data)
+}
+
+priv fn ancestor_ids(node: std.json.DocNode) -> Vec<str> {
+    let data = node.get("key_ancestor_ids") ?? return []
+    if data.is_str() { return std.json.decode<Vec<str>>(data.as_str() ?? "") ?? [] }
+    let ids: Vec<str> = []
+    if data.is_array() {
+        let values = data.elems()
+        while values.next(data) is .Some(entry) {
+            if entry.as_str() is .Some(id) { ids.push(id.clone()) }
+        }
+    }
+    ids
+}
+
+priv fn tokens(node: std.json.DocNode, key: str) -> i64 {
+    // Bound additions across the retention window even for bad upstream data.
+    std.num.clamp(node_int(node, key), 0i64, 1_000_000_000_000i64)
+}
+
+priv fn read_sample(node: std.json.DocNode, now: i64) -> Sample {
+    let timestamp = node_int(node, "timestamp", -1)
+    if timestamp < 0 { timestamp = parse_time(node_text(node, "timestamp")) ?? -1 }
+    let prompt = tokens(node, "prompt_tokens")
+    let completion = tokens(node, "completion_tokens")
+    let total = tokens(node, "total_tokens")
+    if total == 0 { total = prompt + completion }
+    let input_price = node_float(node, "prompt_price")
+    let output_price = node_float(node, "completion_price")
+    let calculated = (prompt.to_f64() * input_price + completion.to_f64() * output_price) / 1e6
+    let status = node_int(node, "status_code")
+    Sample {
+        id: node_int(node, "id"), time: timestamp, endpoint: node_text(node, "endpoint"),
+        provider: node_text(node, "provider"), provider_id: node_text(node, "provider_id"),
+        upstream_index: node_int(node, "provider_key_index", -1), model: node_text(node, "model"),
+        upstream_model: node_text(node, "upstream_model"), stream: node_flag(node, "is_stream", false),
+        key: node_text(node, "api_key_id"), ancestors: ancestor_ids(node),
+        name: node_text(node, "api_key_name"), group: node_text(node, "api_key_group"),
+        ip: node_text(node, "client_ip"), status, success: node_flag(node, "success", status >= 200 && status < 400),
+        flagged: node_flag(node, "is_flagged", false), prompt, completion, total,
+        reasoning: tokens(node, "reasoning_tokens"), cached: tokens(node, "cached_tokens"),
+        created: tokens(node, "cache_creation_tokens"), input_price, output_price, cost: node_float(node, "cost", calculated),
+        elapsed: node_float(node, "process_time"), first: node_float(node, "first_response_time"),
+        retries: node_int(node, "retry_count"), hops: retry_hops(node, now)
+    }
+}
+
+/// Decode the stored rows once per request. Only stable key IDs and redacted
+/// display fields enter aggregates. Historical ancestry comes from each row.
+priv fn history(logs: str, config: str, now: i64) -> History {
+    let result = History { meta: key_metadata(config) }
+    if logs.is_empty() || logs == "[]" { return result }
+    let doc = std.json.Doc.parse(logs) ?? return History { valid: false, meta: Map.new() }
+    let root = doc.root()
+    if !root.is_array() { return History { valid: false, meta: Map.new() } }
+    let iter = root.elems()
+    while iter.next(root) is .Some(node) {
+        let row = read_sample(node, now)
+        if row.time < 0 || row.time > LAST_SECOND || row.id < 1 { result.valid = false }
+        if !row.key.is_empty() && !result.meta.contains(row.key) {
+            result.meta.insert(row.key.clone(), KeyMeta {
+                hash: key_hash(row.key), prefix: "***", name: row.name.clone(), group: row.group.clone()
+            })
+        }
+        result.rows.push(move row)
+    }
+    result
+}
+
+priv fn provider_matches(provider: str, providers: Vec<str>) -> bool {
+    if providers.is_empty() { return true }
+    for name in providers {
+        if provider == name || provider.starts_with("$name:") { return true }
+    }
+    false
+}
+
+priv fn selector_matches(row: Sample, providers: Vec<str>, models: Vec<str>) -> bool {
+    (models.is_empty() || models.contains(row.model)) && provider_matches(row.provider, providers)
+}
+
+/// Native history records all attempts. Older journals may omit the final
+/// attempt, especially on a successful response.
+priv fn final_in_history(row: Sample) -> bool {
+    if row.hops.is_empty() || row.hops.len().to_i64() <= row.retries { return false }
+    let last = row.hops[row.hops.len() - 1]
+    last.provider == row.provider && last.success == row.success && (last.status == 0 || last.status == row.status)
+}

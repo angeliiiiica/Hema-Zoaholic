@@ -101,7 +101,7 @@ export default function Login() {
             <Activity className="w-8 h-8 text-primary" />
           </div>
           <h1 className="text-2xl font-bold text-foreground tracking-tight">Zoaholic Gateway</h1>
-          <p className="text-muted-foreground mt-2">请输入 API Key 登录管理控制台</p>
+          <p className="text-muted-foreground mt-2">请使用管理员用户名和密码登录</p>
         </div>
 
         {expiredHint && (

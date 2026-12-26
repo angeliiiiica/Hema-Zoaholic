@@ -42,7 +42,7 @@ jobs:
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
           else
-            VERSION=$(grep -E '^version\s*=\s*"' pyproject.toml | head -n 1 | cut -d'"' -f2)
+            VERSION=$(awk -F'"' '/^priv const VERSION: str = / { print $2; exit }' src/main.blood)
           fi
 
           if [[ -z "$VERSION" ]]; then

@@ -1,0 +1,14 @@
+namespace zoaholic.dialect
+
+/// Source is the dialect of the supplied body. Target is the destination
+/// dialect. Model is the route's upstream name for a request, and the public
+/// alias for a reply. Missing upstream IDs and timestamps use request-scoped
+/// defaults, including the same values throughout a streamed response.
+pub struct Context {
+    pub source: str
+    pub target: str
+    pub model: str
+    pub id: str = ""
+    pub created: i64 = 0
+    pub legacy_thinking: bool = false
+}

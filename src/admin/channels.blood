@@ -1,0 +1,459 @@
+namespace zoaholic.admin
+
+/// All network I/O stays in the server's normal outbound transport. These
+/// descriptions are produced only for authenticated console operations.
+pub struct ChannelRequest {
+    pub error: str = ""
+    pub blocked: bool = false
+    pub provider: str = "{}"
+    pub model: str = ""
+    pub payload: str = ""
+    pub virtual_route: bool = false
+    pub timeout: i64 = 30
+    pub url: str = ""
+    pub proxy: str = ""
+    pub method: str = "GET"
+    pub headers: str = "{}"
+    pub balance: str = ""
+}
+
+priv fn blocked_probe() -> ChannelRequest {
+    ChannelRequest { blocked: true, error: "Local gateway credentials cannot be used upstream" }
+}
+
+priv fn fallback(value: str, other: str) -> str {
+    if value.is_empty() { other.clone() } else { value.clone() }
+}
+
+priv fn channel_default(engine: str) -> str {
+    match engine {
+        "openai" | "openai-image" | "openai-responses" => "https://api.openai.com/v1",
+        "openrouter" => "https://openrouter.ai/api/v1",
+        "claude" => "https://api.anthropic.com/v1",
+        "claude-code" => "https://api.anthropic.com",
+        "codex" => "https://chatgpt.com/backend-api/codex",
+        "antigravity" => "https://daily-cloudcode-pa.googleapis.com",
+        "gemini-cli" => "https://cloudcode-pa.googleapis.com",
+        "gemini" => "https://generativelanguage.googleapis.com/v1beta",
+        "vertex" | "vertex-gemini" => "https://aiplatform.googleapis.com/v1beta",
+        "vertex-claude" => "https://aiplatform.googleapis.com/v1",
+        "grok" => "https://cli-chat-proxy.grok.com/v1",
+        "azure" => "https://{resource}.openai.azure.com",
+        "cloudflare" => "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai",
+        "aws" => "https://bedrock-runtime.us-east-1.amazonaws.com",
+        "fal" => "https://fal.run",
+        _ => "",
+    }
+}
+
+priv fn channel_auth(engine: str) -> str {
+    match engine {
+        "claude" => "x-api-key",
+        "gemini" | "vertex" | "vertex-gemini" => "x-goog-api-key",
+        "azure" => "api-key",
+        _ => "Authorization",
+    }
+}
+
+priv fn channel_setting(mut row: std.json.Writer, key: str, label: str, example: str) {
+    row.begin_object()
+    row.field_str("key", key)
+    row.field_str("label", label)
+    row.field_str("type", "text")
+    row.field_str("placeholder", example)
+    row.end_object()
+}
+
+priv fn channel_list() -> Reply {
+    let rows: Vec<str> = []
+    for item in zoaholic.json.items(zoaholic.routing.supported_engines()) {
+        let engine = zoaholic.json.unquote(item)
+        let kind = match engine {
+            "claude" => "anthropic",
+            "azure" | "grok" => "openai-responses",
+            _ => engine.clone(),
+        }
+        let header = channel_auth(engine)
+        let auth = match engine {
+            "aws" => "AWS Signature Version 4",
+            "fal" => "Authorization: Key {api_key}",
+            _ => if header == "Authorization" { "Authorization: Bearer {api_key}" } else { "$header: {api_key}" },
+        }
+        let row = std.json.Writer.new()
+        row.begin_object()
+        row.field_str("id", engine)
+        row.field_str("type_name", kind)
+        row.field_str("default_base_url", channel_default(engine))
+        row.field_str("default_token_url", "")
+        row.field_str("auth_header", auth)
+        row.field_str("description", "$engine API")
+        row.field_bool("has_passthrough_adapter", engine != "aws" && engine != "fal" && engine != "gemini-cli" && engine != "antigravity")
+        row.field_bool("has_passthrough_stream_adapter", false)
+        row.field_bool("has_passthrough_response_adapter", false)
+        let discovery = match engine {
+            "aws" | "passthrough" | "codex" | "gemini-cli" | "antigravity" => false,
+            _ => true,
+        }
+        row.field_bool("has_models_adapter", discovery)
+        row.field_bool("supports_documents", engine == "claude" || engine == "gemini" || engine == "openai-responses")
+        row.field_bool("supports_audio", engine == "openai" || engine == "gemini")
+        row.field_bool("is_oauth", zoaholic.routing.oauth_engine(engine))
+        row.field_str("source", "builtin")
+        row.key("ui_slots")
+        row.begin_object()
+        row.end_object()
+        row.key("preference_toggles")
+        row.begin_array()
+        if engine.starts_with("vertex-") || engine == "gemini-cli" || engine == "antigravity" {
+            channel_setting(mut row, "project_id", "Google Cloud 项目 ID", "留空使用账号配置")
+        }
+        if engine.starts_with("vertex-") {
+            channel_setting(mut row, "location", "Vertex 服务区域", "us-central1")
+        }
+        if engine == "cloudflare" {
+            channel_setting(mut row, "cf_account_id", "Cloudflare 账户 ID", "账户 ID")
+        }
+        if engine == "aws" {
+            channel_setting(mut row, "aws_region", "AWS 区域（API 地址留空时）", "us-east-1")
+        }
+        if engine == "openai-responses" || engine == "codex" {
+            row.begin_object()
+            row.field_str("key", "websocket")
+            row.field_str("label", "WebSocket 传输（实验）")
+            row.field_str("tip", "流式请求使用 WebSocket 连接上游 Responses 端点。在上游确认前连接失败时回退至 HTTP。")
+            row.end_object()
+        }
+        row.end_array()
+        row.end_object()
+        rows.push(row.finish())
+    }
+    ok("{\"channels\":${zoaholic.json.array(rows)}}")
+}
+
+priv fn masked(value: str) -> str {
+    if value.len() <= 7 || !std.text.is_ascii(value) { return "***" }
+    "${value[0..3]}...${value[value.len() - 4..value.len()]}"
+}
+
+priv fn playground_keys(config: str) -> Reply {
+    let rows: Vec<str> = []
+    let entries = zoaholic.json.items(zoaholic.json.get(config, "api_keys"))
+    for i in 0..entries.len() {
+        let api = zoaholic.json.text(entries[i], "api").trim()
+        if api.is_empty() { continue }
+        let name = fallback(zoaholic.json.get(entries[i], "name"), "null")
+        let preview = zoaholic.json.quote(masked(api))
+        rows.push("{\"index\":$i,\"name\":$name,\"masked_key\":$preview,\"api\":${zoaholic.json.quote(api)}}")
+    }
+    ok("{\"keys\":${zoaholic.json.array(rows)}}")
+}
+
+priv fn group_catalog(body: str, config: str) -> Reply {
+    let groups = zoaholic.json.get(body, "groups")
+    if groups.starts_with("\"") { groups = "[$groups]" }
+    if !groups.starts_with("[") || zoaholic.json.items(groups).is_empty() { groups = r#"["default"]"# }
+    let models = zoaholic.json.items(zoaholic.routing.models_by_groups(config, groups))
+    let rows: Vec<str> = []
+    for model in models {
+        if model.starts_with("{") { rows.push(model.clone()) }
+        else { rows.push("{\"id\":$model,\"object\":\"model\",\"owned_by\":\"Zoaholic\",\"created\":1720524448858}") }
+    }
+    ok("{\"models\":${zoaholic.json.array(rows)}}")
+}
+
+priv fn key_candidates(raw: str) -> Vec<str> {
+    let values: Vec<str> = if raw.starts_with("[") { zoaholic.json.items(raw) } else { [raw.clone()] }
+    let result: Vec<str> = []
+    for value in values {
+        let key = zoaholic.json.unquote(value).trim()
+        if value.starts_with("{") {
+            key = zoaholic.json.text(value, "key").trim()
+            let pairs = zoaholic.json.fields(value)
+            if key.is_empty() && pairs.len() == 1 { key = pairs[0].key.trim() }
+            if zoaholic.json.flag(value, "disabled", false) && !key.starts_with("!") { key = "!$key" }
+        }
+        if !key.is_empty() && key != "!" { result.push(move key) }
+    }
+    result
+}
+
+priv fn channel_key(body: str, snapshot: str) -> str {
+    let direct = fallback(zoaholic.json.get(body, "api_key"), zoaholic.json.get(body, "api"))
+    let supplied = zoaholic.json.unquote(direct).trim()
+    if !supplied.is_empty() { return std.text.strip_prefix(supplied, "!") ?? supplied.clone() }
+    let first = ""
+    for source in [direct, zoaholic.json.get(snapshot, "api"), zoaholic.json.get(snapshot, "api_keys"), zoaholic.json.get(body, "api_keys")] {
+        for candidate in key_candidates(source) {
+            if !candidate.starts_with("!") { return candidate.clone() }
+            if first.is_empty() { first = std.text.strip_prefix(candidate, "!") ?? "" }
+        }
+    }
+    first
+}
+
+priv fn safe_header(name: str, value: str) -> bool {
+    if name.is_empty() || contains_control(value) { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+    }
+    let lower = std.text.ascii_lower_str(name)
+    let denied: Vec<str> = ["host", "content-length", "transfer-encoding", "connection", "expect", "proxy-authorization",
+      "upgrade", "proxy-connection", "te", "trailer", "cookie"]
+    !denied.contains(lower)
+}
+
+priv fn model_headers(engine: str, key: str, preferences: str) -> str {
+    let headers = r#"{"Accept":"application/json"}"#
+    let header = channel_auth(engine)
+    if !key.is_empty() {
+        let value = if header == "Authorization" { "Bearer $key" } else { key.clone() }
+        headers = zoaholic.json.set(headers, header, zoaholic.json.quote(value))
+    }
+    if engine == "claude" { headers = zoaholic.json.set(headers, "anthropic-version", r#""2023-06-01""#) }
+    for field in zoaholic.json.fields(zoaholic.json.get(preferences, "headers")) {
+        let value = zoaholic.json.unquote(field.value)
+        if !safe_header(field.key, value) { continue }
+        let name = std.text.ascii_lower_str(field.key)
+        if name == std.text.ascii_lower_str(header) { headers = zoaholic.json.remove(headers, header) }
+        headers = zoaholic.json.set(headers, name, zoaholic.json.quote(value))
+    }
+    headers
+}
+
+priv fn trim_url(url: str) -> str {
+    let n = url.len()
+    while n > 0 && url.byte(n - 1) == '/' { n -= 1 }
+    url[0..n].clone()
+}
+
+/// A proxy is an endpoint, never a substitution template. Keep credentials
+/// out of errors and reject ambiguous authorities before starting a transfer.
+priv fn valid_proxy(value: str) -> bool {
+    if value.len() > 4096 || !std.text.is_ascii(value) || contains_control(value) ||
+       value.contains(" ") || value.contains("\\") || value.contains("?") || value.contains("#") { return false }
+    let parts = value.split_once("://") ?? return false
+    let protocols: Vec<str> = ["http", "https", "socks4", "socks4a", "socks5", "socks5h"]
+    if !protocols.contains(std.text.ascii_lower_str(parts.before)) { return false }
+    let authority = std.text.strip_suffix(parts.after, "/") ?? parts.after.clone()
+    if authority.is_empty() || authority.contains("/") || authority.ends_with(":") { return false }
+    let decoded = ""
+    if (try std.enc.push_percent_decode(mut decoded, authority)).is_err() { return false }
+    if contains_control(decoded) || decoded.contains("{") || decoded.contains("}") { return false }
+    let labels = authority.split("@")
+    if labels.len() > 2 || labels[0].is_empty() { return false }
+    let parsed = std.url.parse("http://$authority") catch { std.Malformed {} => return false }
+    !parsed.host.is_empty() && parsed.port != .Some(0)
+}
+
+priv fn channel_proxy(prefs: str, body: str, config: str) -> Option<str> {
+    let global = zoaholic.json.get(config, "preferences")
+    for raw in [zoaholic.json.get(prefs, "proxy"), zoaholic.json.get(body, "proxy"), zoaholic.json.get(global, "proxy")] {
+        if !present(raw) { continue }
+        if !raw.starts_with("\"") { return .None }
+        let value = zoaholic.json.unquote(raw)
+        if contains_control(value) { return .None }
+        let url = value.trim()
+        if url.is_empty() { continue }
+        if !valid_proxy(url) { return .None }
+        return .Some(move url)
+    }
+    .Some("")
+}
+
+priv fn model_url(engine: str, url: str) -> str {
+    if url.ends_with("#") { return std.text.strip_suffix(url, "#") ?? "" }
+    let base = trim_url(url)
+    if base.ends_with("/models") { return base }
+    if engine == "azure" { return "$base/openai/models?api-version=2024-10-21" }
+    if engine == "claude" { return "$base/models?limit=1000" }
+    "$base/models"
+}
+
+@derive(Copy)
+priv struct Probe {
+    engine: view str
+    url: view str
+    key: view str
+    name: view str
+}
+
+priv fn select_test_provider(snapshot: str, body: str, probe: Probe) -> str {
+    let engine = probe.engine
+    let url = probe.url
+    let key = probe.key
+    let name = probe.name
+    let provider = public_fields(snapshot)
+    for field in ["api", "api_keys", "sub_channels", "models"] {
+        provider = zoaholic.json.remove(provider, field)
+    }
+    if zoaholic.json.text(provider, "provider").is_empty() {
+        let selected = fallback(zoaholic.json.text(body, "provider"), "test_$engine")
+        provider = zoaholic.json.set(provider, "provider", zoaholic.json.quote(selected))
+    }
+    provider = zoaholic.json.set(provider, "engine", zoaholic.json.quote(engine))
+    provider = zoaholic.json.set(provider, "base_url", zoaholic.json.quote(url))
+    provider = zoaholic.json.set(provider, "enabled", "true")
+    if !key.is_empty() { provider = zoaholic.json.set(provider, "api", zoaholic.json.quote(key)) }
+    if !present(zoaholic.json.get(provider, "preferences")) && zoaholic.json.get(body, "preferences").starts_with("{") {
+        provider = zoaholic.json.set(provider, "preferences", zoaholic.json.get(body, "preferences"))
+    }
+    let models = zoaholic.json.items(fallback(zoaholic.json.get(snapshot, "model"), zoaholic.json.get(snapshot, "models")))
+    let alias = name.clone()
+    let prefix = zoaholic.json.text(provider, "model_prefix").trim()
+    if !prefix.is_empty() && name.starts_with(prefix) { alias = std.text.strip_prefix(name, prefix) ?? name.clone() }
+    let found = false
+    for item in models {
+        if zoaholic.json.unquote(item) == alias { found = true }
+        for pair in zoaholic.json.fields(item) {
+            if zoaholic.json.unquote(pair.value) == alias { found = true }
+        }
+    }
+    if !found {
+        let hint = zoaholic.json.text(body, "upstream_model").trim()
+        if !hint.is_empty() && hint != alias { models.push(zoaholic.json.set("{}", hint, zoaholic.json.quote(alias))) }
+        else { models.push(zoaholic.json.quote(alias)) }
+    }
+    zoaholic.json.set(provider, "model", zoaholic.json.array(models))
+}
+
+pub fn channel_request(path: str, body: str, config: str, now: i64 = 0, oauth: str = "{}") -> ChannelRequest {
+    let snapshot = zoaholic.json.get(body, "provider_snapshot")
+    let engine = fallback(zoaholic.json.text(body, "engine"), fallback(zoaholic.json.text(snapshot, "engine"),
+                           fallback(zoaholic.json.text(body, "type"), "openai")))
+    let key = channel_key(body, snapshot)
+    if contains_control(key) { return ChannelRequest { error: "Invalid provider key" } }
+    let configured = fallback(zoaholic.json.text(body, "base_url").trim(), zoaholic.json.text(snapshot, "base_url").trim())
+    // Bedrock's regional endpoint is resolved by the signer. A synthetic
+    // us-east-1 base here would override the operator's configured region.
+    let url = if engine == "aws" { configured.clone() } else { fallback(configured, channel_default(engine)) }
+    if !url.is_empty() && !url.starts_with("https://") && !url.starts_with("http://") {
+        if url.contains("://") { return ChannelRequest { error: "Unsupported URL scheme" } }
+        url = "https://$url"
+    }
+    if contains_control(url) || url.contains(" ") { return ChannelRequest { error: "Invalid provider URL" } }
+    let prefs = zoaholic.json.merge(zoaholic.json.get(snapshot, "preferences"), zoaholic.json.get(body, "preferences"))
+    let account = zoaholic.routing.oauth_engine(engine) || key.starts_with("oauth:")
+    let virtual = path == "/v1/channels/test" && (zoaholic.json.flag(body, "virtual_route_test", false) ||
+        zoaholic.json.flag(snapshot, "_virtual_route_test", false))
+    let proxy = ""
+    if !account && !virtual {
+        let .Some(resolved) = channel_proxy(prefs, body, config) else {
+            return ChannelRequest { blocked: true, error: "Invalid or unsupported proxy address" }
+        }
+        proxy = move resolved
+        if !proxy.is_empty() { prefs = zoaholic.json.set(prefs, "proxy", zoaholic.json.quote(proxy)) }
+    }
+    let probe = zoaholic.json.merge(snapshot, body)
+    probe = zoaholic.json.set(probe, "preferences", prefs)
+    probe = zoaholic.json.set(probe, "api", zoaholic.json.quote(key))
+    probe = zoaholic.json.set(probe, "engine", zoaholic.json.quote(engine))
+    probe = zoaholic.json.set(probe, "base_url", zoaholic.json.quote(url))
+    if !zoaholic.routing.upstream_allowed(config, probe) { return blocked_probe() }
+    if engine == "aws" && path != "/v1/channels/test" {
+        // Only gateway requests have the SigV4 signing context.
+        return ChannelRequest { error: "Unsigned AWS probes are unavailable" }
+    }
+    if engine == "fal" && path == "/v1/channels/fetch_models" {
+        return ChannelRequest { url: "https://fal.ai/api/models?limit=1000&page=1", proxy }
+    }
+    if path != "/v1/channels/test" && account {
+        // Never treat a private account handle as a bearer credential or
+        // attach an OAuth token to a user-defined balance URL.
+        if path == "/v1/channels/balance" { return ChannelRequest { error: "OAuth quota lookup unavailable" } }
+        if path == "/v1/channels/fetch_models" {
+            let .Some(route) = zoaholic.routing.oauth_models(probe, oauth, now, config) else {
+                return ChannelRequest { error: "OAuth model discovery unavailable for this provider" }
+            }
+            return ChannelRequest { url: route.url.clone(), headers: route.headers.clone() }
+        }
+    }
+    if path == "/v1/channels/balance" {
+        let request = balance_request(url, key, prefs)
+        if !request.url.is_empty() && !zoaholic.routing.upstream_allowed(config, zoaholic.json.set("{}", "base_url", zoaholic.json.quote(request.url))) {
+            return blocked_probe()
+        }
+        if request.error.is_empty() { request.proxy = move proxy }
+        return request
+    }
+    if path == "/v1/channels/fetch_models" {
+        if url.is_empty() { return ChannelRequest { error: "Provider URL is required" } }
+        return ChannelRequest { url: model_url(engine, url), headers: model_headers(engine, key, prefs), proxy }
+    }
+    if path != "/v1/channels/test" { return ChannelRequest { error: "Unknown channel operation" } }
+    let model = fallback(zoaholic.json.text(body, "model"), fallback(zoaholic.json.text(body, "model_alias"),
+                         zoaholic.json.text(body, "upstream_model"))).trim()
+    if model.is_empty() { return ChannelRequest { error: "Model is required" } }
+    if virtual {
+        let routes = zoaholic.json.get(zoaholic.json.get(config, "preferences"), "virtual_models")
+        if !present(zoaholic.json.get(routes, model)) { return ChannelRequest { error: "Unknown virtual model" } }
+    } else {
+        if url.is_empty() && engine != "aws" { return ChannelRequest { error: "Provider URL is required" } }
+        let prefix = zoaholic.json.text(snapshot, "model_prefix").trim()
+        if !prefix.is_empty() && !model.starts_with(prefix) { model = "$prefix$model" }
+    }
+    let prompt = fallback(zoaholic.json.text(body, "prompt"), "Hi")
+    let limit = std.num.clamp(zoaholic.json.integer(body, "max_tokens", 16), 1i64, 1_048_576i64)
+    let timeout = std.num.clamp(zoaholic.json.integer(body, "timeout", 30), 1i64, 3600i64)
+    let stream = zoaholic.json.flag(body, "stream", false)
+    let temp = zoaholic.json.number(body, "temperature", 0.5)
+    if !std.f64.is_finite(temp) { return ChannelRequest { error: "Invalid temperature" } }
+    let messages = "[{\"role\":\"user\",\"content\":${zoaholic.json.quote(prompt)}}]"
+    let payload = "{\"model\":${zoaholic.json.quote(model)},\"messages\":$messages,\"max_tokens\":$limit,\"stream\":$stream,\"temperature\":${std.json.encode(temp)}}"
+    let provider = if virtual { "{}" } else { select_test_provider(snapshot, body, Probe { engine, url, key, name: model }) }
+    if !virtual && !account { provider = zoaholic.json.set(provider, "preferences", prefs) }
+    if !virtual && !zoaholic.routing.upstream_allowed(config, provider) { return blocked_probe() }
+    ChannelRequest { provider, model, payload, virtual_route: virtual, timeout, method: "POST", proxy }
+}
+
+priv fn model_list(response: str) -> Reply {
+    if !zoaholic.json.valid(response) { return problem(502, "Invalid models response") }
+    let raw = response.trim()
+    if !raw.starts_with("[") {
+        for key in ["data", "models", "publisherModels", "items"] {
+            let values = zoaholic.json.get(response, key)
+            if values.starts_with("[") { raw = move values; break }
+        }
+    }
+    if !raw.trim().starts_with("[") { return problem(502, "Models response is missing the model list") }
+    let models: Vec<str> = []
+    let seen = Set.new<str>()
+    for item in zoaholic.json.items(raw) {
+        let model = fallback(zoaholic.json.text(item, "id"), fallback(zoaholic.json.text(item, "name"), zoaholic.json.unquote(item)))
+        for prefix in ["models/", "publishers/google/models/", "publishers/anthropic/models/"] {
+            if model.starts_with(prefix) { model = std.text.strip_prefix(model, prefix) ?? ""; break }
+        }
+        if !model.is_empty() && seen.insert(model.clone()) { models.push(move model) }
+    }
+    ok("{\"models\":${std.json.encode(models)}}")
+}
+
+pub fn channel_result(path: str, request: ChannelRequest, status: i32, response: str, latency_ms: i64) -> Reply {
+    if !request.error.is_empty() {
+        if path == "/v1/channels/balance" && !request.blocked && request.balance.is_empty() {
+            return ok("{\"supported\":false,\"error\":${zoaholic.json.quote(request.error)}}")
+        }
+        return problem(400, request.error)
+    }
+    let success = status >= 200 && status < 300
+    let message = if status == 0 { "Upstream unavailable" } else { "HTTP $status" }
+    if path == "/v1/channels/fetch_models" {
+        if !success { return problem(if status >= 400 && status < 600 { status } else { 502 }, message) }
+        return model_list(response)
+    }
+    if path == "/v1/channels/balance" { return balance_result(request, status, response) }
+    if path != "/v1/channels/test" { return problem(404, "Unknown channel operation") }
+    let preview = "null"
+    let error = "null"
+    if success {
+        message = "测试成功"
+        let short = response.floor_char_boundary(std.num.min(response.len(), 800u64))
+        preview = zoaholic.json.quote(response[0..short])
+    } else {
+        // Never reflect upstream error bodies, which can echo credentials.
+        error = zoaholic.json.quote(message)
+    }
+    let auth_failed = status == 401 || status == 403
+    let code = if status > 0 { "$status" } else { "null" }
+    ok("{\"success\":$success,\"latency_ms\":$latency_ms,\"message\":${zoaholic.json.quote(message)},\"error\":$error,\"upstream_status_code\":$code,\"auth_failed\":$auth_failed,\"response_preview\":$preview}")
+}

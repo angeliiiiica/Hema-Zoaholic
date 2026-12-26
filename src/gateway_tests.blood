@@ -1,0 +1,73 @@
+namespace zoaholic
+
+test "trusted proxies are opt in and processed from the peer backwards" {
+    let request = zoaholic.net.reader().request
+    request.forwarded = "198.51.100.9, 192.0.2.3, 127.0.0.1"
+    assert client_address("127.0.0.1", request, []) == "127.0.0.1"
+    assert client_address("127.0.0.1", request, ["127.0.0.0/8"]) == "192.0.2.3"
+    assert client_address("192.0.2.99", request, ["127.0.0.0/8"]) == "192.0.2.99"
+    assert client_address("::1", request, ["::1", "127.0.0.1", "192.0.2.0/24"]) == "198.51.100.9"
+}
+
+test "login failures expire and never lock out an unrelated client" {
+    let failures: Map<str, Vec<i64>> = Map.new()
+    for i in 0..6 { login_result(mut failures, "first", 1000 + i.to_i64(), false) }
+    assert locked(failures, "first", 2000)
+    assert !locked(failures, "second", 2000)
+    assert !locked(failures, "first", 601001)
+    login_result(mut failures, "first", 2000, true)
+    assert !locked(failures, "first", 2001)
+}
+
+test "Gemini model selectors, preflights and native subpaths stay distinct" {
+    assert parse_model_path("/v1beta/models/team/name:large:streamGenerateContent") == "team/name:large"
+    assert gateway_dialect("/v1/models/name:generateContent") == "gemini"
+    assert gateway_dialect("/v1/responses/input_tokens") == "passthrough"
+    assert gateway_dialect("/v1/messages/count_tokens") == "passthrough"
+    assert gateway_dialect("/v1/messages/../keys").is_empty()
+    assert cors("https://dev.invalid", []).is_empty()
+    assert cors("https://dev.invalid\r\nx: y", ["*"]).is_empty()
+    assert cors("https://dev.invalid", ["https://dev.invalid"]).contains("Access-Control-Allow-Origin: https://dev.invalid")
+}
+
+test "interceptor opt-in keeps unrelated options and never mutates the caller input" {
+    let settings = r#"{"enabled_plugins":["strip_cache_control","image_filter:quiet","deepseek_thinking_backfill","error_mask:Try later"]}"#
+    let provider = "{\"provider\":\"test\",\"api\":\"fixture\",\"preferences\":$settings}"
+    let req = zoaholic.routing.Request { model: "demo" }
+    let route = zoaholic.routing.preview(provider, req)
+    assert route.is_some()
+    if route is .Some(r) {
+        let original = r#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":"fixture"},{"type":"text","text":"ordinary","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":"finished"}]}"#
+        let result = intercept_request("{}", r, original)
+        assert original.contains("image_url") && original.contains("cache_control")
+        assert !result.contains("image_url") && !result.contains("cache_control")
+        assert result.contains("reasoning_content") && result.contains("ordinary")
+        assert masked_error("{}", r) == "Try later"
+        let disabled = r#"{"preferences":{"disabled_plugins":["image_filter","error_mask"]}}"#
+        assert intercept_request(disabled, r, original).contains("image_url")
+        assert masked_error(disabled, r).is_empty()
+    }
+}
+
+test "plugin retries are bounded, protect safety reasons and respect global disable" {
+    let raw = r#"{"provider":"test","api":"fixture","engine":"gemini","preferences":{"enabled_plugins":["gemini_empty_retry:1000"]}}"#
+    let route = zoaholic.routing.preview(raw, zoaholic.routing.Request { model: "demo" })
+    assert route.is_some()
+    if route is .Some(r) {
+        assert retry_limit("{}", r, r#"{"candidates":[]}"#) == 10
+        assert retry_limit("{}", r, r#"{"candidates":[{"finishReason":"SAFETY"}]}"#) == 0
+        assert retry_limit("{}", r, r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}"#) == 0
+        let disabled = r#"{"preferences":{"disabled_plugins":["gemini_empty_retry"]}}"#
+        assert retry_limit(disabled, r, "{}") == 0
+    }
+    assert tier(40000000, "gpt-5") == "Tier 5"
+    assert tier(40000000, "model").is_empty()
+}
+
+test "response header filtering and bounded binary pass-through" {
+    let h = zoaholic.net.parse_response_headers("HTTP/1.1 200 OK\r\nSet-Cookie: omit\r\nX-API-Key: omit\r\nX-Request-Id: receipt\r\nContent-Type: text/event-stream; charset=utf-8\r\nX-RateLimit-Limit-Tokens: 1,000,000\r\n", 200)
+    assert h.media == "text/event-stream" && h.tpm == 1000000
+    assert !h.extra.contains("omit") && h.extra.contains("receipt")
+    assert binary_type("audio/mpeg") == "audio/mpeg"
+    assert binary_type("text/html") == "application/octet-stream"
+}

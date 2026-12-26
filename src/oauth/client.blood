@@ -1,0 +1,28 @@
+namespace zoaholic.oauth
+
+pub struct Client {
+    pub engine: str
+    pub client_id: str
+    pub secret: str
+    pub redirect_uri: str = ""
+}
+
+pub fn clients() -> Vec<Client> needs { std.sys.Env } {
+    let result: Vec<Client> = []
+    for engine in ["codex", "claude-code", "gemini-cli", "antigravity", "grok"] {
+        let prefix = "OAUTH_${std.text.ascii_upper_str(engine.replace("-", "_"))}"
+        let name = (std.sys.Env.var("${prefix}_CLIENT_ID") ?? "").trim()
+        let redirect_uri = (std.sys.Env.var("${prefix}_REDIRECT_URI") ?? "").trim()
+        let secret = (std.sys.Env.var("${prefix}_CLIENT_SECRET") ?? "").trim()
+        if !name.is_empty() && zoaholic.net.safe_line(name) && zoaholic.net.safe_line(secret) {
+            result.push(Client { engine: engine.clone(), client_id: name, secret, redirect_uri })
+        }
+    }
+    result
+}
+
+pub fn enabled(clients: Vec<Client>) -> str {
+    let names: Vec<str> = []
+    for client in clients { names.push(client.engine.clone()) }
+    std.json.encode(names)
+}

@@ -1,0 +1,168 @@
+namespace zoaholic.routing
+
+priv fn test_plan(mut state: State, config: str, key: str, model: str, now_ms: i64) -> Plan {
+    let access = authenticate(config, key, "192.0.2.1")
+    plan(mut state, config, access, Request { model: model.clone(), estimate: 5 }, now_ms)
+}
+
+test "weighted scheduling is smooth and finite, fallback attempts have no duplicates" {
+    let config = r#"{"api_keys":[{"id":"user","api":"caller"}],"providers":[{"provider":"a","model":["m"],"preferences":{"weight":3}},{"provider":"b","model":["m"],"preferences":{"weight":1}},{"provider":"fallback","model":["m"]}]}"#
+    let state = new_state()
+    let totals: Vec<str> = []
+    for i in 0..8u64 {
+        let plan = test_plan(mut state, config, "caller", "m", i.to_i64())
+        assert plan.status == 200 && plan.routes.len() == 3
+        totals.push(plan.routes[0].provider.clone())
+        assert plan.routes[0].provider != "fallback" && plan.routes[2].provider == "fallback"
+    }
+    assert totals == ["a", "a", "b", "a", "a", "a", "b", "a"]
+    let large = config.replace(r#""weight":3"#, r#""weight":1000000000"#)
+    assert test_plan(mut state, large, "caller", "m", 5000).routes.len() == 3
+}
+
+test "round robin preserves virtual priority and rotates only inside groups" {
+    let config = r#"{"api_keys":[{"api":"caller","preferences":{"SCHEDULING_ALGORITHM":"round_robin"}}],"providers":[{"provider":"a","model":["one"]},{"provider":"b","model":["one"]},{"provider":"c","model":["two"],"preferences":{"weight":300}},{"provider":"d","model":["virtual"]}],"preferences":{"virtual_models":{"virtual":{"chain":[{"value":"one"},{"value":"two"}]}}}}"#
+    let state = new_state()
+    for i in 0..4u64 {
+        let plan = test_plan(mut state, config, "caller", "virtual", 1000)
+        assert plan.status == 200 && plan.routes.len() == 4
+        let preferred = if i % 2 == 0 { "a" } else { "b" }
+        assert plan.routes[0].provider == preferred
+        assert plan.routes[2].provider == "c" && plan.routes[3].provider == "d"
+    }
+}
+
+test "provider key rotation occurs on actual use and preserves configured indices" {
+    let config = r#"{"api_keys":[{"api":"caller"}],"providers":[{"provider":"p","api":["!disabled",{"first":"one"},"second"],"model":["m"],"sub_channels":[{"engine":"claude","model":["n"]}]}]}"#
+    let state = new_state()
+    let before = test_plan(mut state, config, "caller", "m", 1000)
+    assert before.routes.len() == 2 && before.routes[0].provider_key_index == 1
+    let selected = test_plan(mut state, config, "caller", "m", 1001)
+    assert selected.routes[0].provider_key_index == 1
+    assert begin(mut state, selected.routes[0], 1001)
+    let child = test_plan(mut state, config, "caller", "n", 1002)
+    assert child.routes[0].provider_key_index == 2
+    assert zoaholic.json.text(child.routes[0].headers, "x-api-key") == "second"
+    assert begin(mut state, child.routes[0], 1003)
+    assert test_plan(mut state, config, "caller", "m", 1004).routes[0].provider_key_index == 1
+}
+
+test "key rules match in declaration order, retry tri-state and automatic disablement survive restart" {
+    let config = r#"{"api_keys":[{"api":"caller"}],"providers":[{"provider":"p","api":["provider-A","provider-B"],"model":["m"],"preferences":{"key_rules":[{"match":{"status":[401,403]},"duration":-1,"retry":true},{"match":{"keyword":["overloaded"]},"duration":3,"remap":429,"retry":false},{"match":"default","duration":0}]}}]}"#
+    let state = new_state()
+    let plan = test_plan(mut state, config, "caller", "m", 1000)
+    assert plan.routes.len() == 2
+    assert begin(mut state, plan.routes[0], 1000)
+    assert failed(mut state, plan.routes[0], 401, "overloaded", 1100)
+    assert !begin(mut state, plan.routes[0], 1101)
+    assert begin(mut state, plan.routes[1], 1101)
+    assert remap(plan.routes[1], 529, "OVERLOADED") == 429
+    assert !failed(mut state, plan.routes[1], 529, "OVERLOADED", 1200)
+    let snapshot = save_state(state)
+    assert zoaholic.json.valid(snapshot)
+    assert !snapshot.contains("provider-A") && !snapshot.contains("provider-B") && !snapshot.contains("OVERLOADED")
+    let restored = load_state(config, snapshot, 2000)
+    assert test_plan(mut restored, config, "caller", "m", 2100).status == 429
+    assert test_plan(mut restored, config, "caller", "m", 4200).routes.len() == 1
+    assert key_status(restored, config, 4200).contains("provider-A")
+    assert re_enable(mut restored, config, "p", "provider-A")
+    assert test_plan(mut restored, config, "caller", "m", 4300).routes.len() == 2
+    assert key_status(restored, config, 4300) == "{}"
+}
+
+test "BYOK failures never disable keys, leak into state or trigger automatic retries" {
+    let config = r#"{"api_keys":[{"api":"bring-*","model":["custom/*"]},{"api":"ordinary"}],"providers":[{"provider":"custom","api":["*"],"model":["*"],"preferences":{"key_rules":[{"match":"default","duration":-1,"retry":true}]}}]}"#
+    let state = new_state()
+    let plan = test_plan(mut state, config, "bring-private", "dynamic", 100)
+    assert plan.status == 200 && plan.routes.len() == 1
+    assert plan.routes[0].provider_key_index == -1
+    assert zoaholic.json.text(plan.routes[0].headers, "Authorization") == "Bearer private"
+    assert begin(mut state, plan.routes[0], 101)
+    assert !failed(mut state, plan.routes[0], 401, "invalid", 102)
+    assert key_status(state, config, 102) == "{}"
+    assert !save_state(state).contains("private")
+    assert test_plan(mut state, config, "ordinary", "dynamic", 103).routes.is_empty()
+    assert test_plan(mut state, config, "bring-another", "dynamic", 104).status == 200
+}
+
+test "HTTP errors cool only the exhausted channel, preserving other providers" {
+    let config = r#"{"api_keys":[{"api":"caller"}],"providers":[{"provider":"a","api":["one","two"],"model":["m"]},{"provider":"b","model":["m"]}],"preferences":{"cooldown_period":2}}"#
+    let state = new_state()
+    let plan = test_plan(mut state, config, "caller", "m", 0)
+    assert failed(mut state, plan.routes[0], 503, "", 10)
+    assert test_plan(mut state, config, "caller", "m", 11).routes.len() == 3
+    assert failed(mut state, plan.routes[1], 502, "", 20)
+    let fallback = test_plan(mut state, config, "caller", "m", 30)
+    assert fallback.routes.len() == 1 && fallback.routes[0].provider == "b"
+    assert test_plan(mut state, config, "caller", "m", 2020).routes.len() == 3
+    assert !failed(mut state, plan.routes[1], 400, "", 2021)
+}
+
+test "input limit, upstream request and token windows, fallback key selection" {
+    let config = r#"{"api_keys":[{"api":"caller"}],"providers":[{"provider":"p","api":["one","two"],"model":["m","n"],"preferences":{"api_key_rate_limit":"8/tpr,1/s,10/tpm,6/otpm"}}]}"#
+    let state = new_state()
+    let auth = authenticate(config, "caller", "")
+    assert plan(mut state, config, auth, Request { model: "m", estimate: 12 }, 1).status == 413
+    let plan = test_plan(mut state, config, "caller", "m", 10)
+    assert begin(mut state, plan.routes[0], 10)
+    assert !begin(mut state, plan.routes[0], 20)
+    assert begin(mut state, plan.routes[1], 20)
+    upstream_usage(mut state, plan.routes[0], 4, 6, 30)
+    assert !begin(mut state, plan.routes[0], 1030)
+    let other = test_plan(mut state, config, "caller", "n", 2000)
+    assert !begin(mut state, other.routes[0], 2001)
+    assert begin(mut state, other.routes[1], 2001)
+    assert begin(mut state, plan.routes[0], 60030)
+}
+
+test "round robin cursors are independent by model and caller" {
+    let config = r#"{"api_keys":[{"api":"first"},{"api":"second"}],"preferences":{"SCHEDULING_ALGORITHM":"round_robin"},"providers":[{"provider":"a","model":["m","n"]},{"provider":"b","model":["m","n"]}]}"#
+    let state = new_state()
+    assert test_plan(mut state, config, "first", "m", 1).routes[0].provider == "a"
+    assert test_plan(mut state, config, "first", "n", 2).routes[0].provider == "a"
+    assert test_plan(mut state, config, "second", "m", 3).routes[0].provider == "a"
+    assert test_plan(mut state, config, "first", "m", 4).routes[0].provider == "b"
+}
+
+test "a request cannot exhaust an unlimited credential pool or skip the preflight ceiling" {
+    let entries: Vec<str> = []
+    for i in 0..503u64 { entries.push(zoaholic.json.quote("fixture-$i")) }
+    let raw = r#"{"api_keys":[{"api":"first"}],"providers":[{"provider":"large","model":["m"],"api":[]},{"provider":"fallback","model":["m"]}]}"#
+    let config = raw.replace("[]", zoaholic.json.array(entries))
+    let state = new_state()
+    let result = test_plan(mut state, config, "first", "m", 1)
+    assert result.status == 200 && result.routes.len() == 500
+    assert !result.routes[499].final_key
+    state.pauses.insert(result.routes[0].key_ref.clone(), Pause { until: -1 })
+    let limited = test_plan(mut state, config, "first", "m", 2)
+    assert limited.status == 200 && limited.routes.len() == 499
+    assert limited.routes[0].provider_key_index == 1 && limited.routes[498].provider_key_index == 499
+}
+
+test "lottery and random order never duplicate attempts and smart choices use recent health" {
+    let config = r#"{"api_keys":[{"api":"caller","preferences":{"SCHEDULING_ALGORITHM":"lottery"}}],"providers":[{"provider":"a","model":["m"],"preferences":{"weight":3}},{"provider":"b","model":["m"],"preferences":{"weight":1}},{"provider":"fallback","model":["m"]}]}"#
+    let state = new_state()
+    for i in 0..10u64 {
+        let result = test_plan(mut state, config, "caller", "m", i.to_i64())
+        assert result.routes.len() == 3 && result.routes[0].provider != result.routes[1].provider
+        assert result.routes[2].provider == "fallback"
+    }
+    let random = test_plan(mut state, config.replace("lottery", "random"), "caller", "m", 12)
+    assert random.routes.len() == 3 && random.routes[0].provider != random.routes[1].provider &&
+        random.routes[0].provider != random.routes[2].provider && random.routes[1].provider != random.routes[2].provider
+    let smart = config.replace("lottery", "smart_round_robin")
+    state.health.insert(channel_ref("b", "m"), 700)
+    assert test_plan(mut state, smart, "caller", "m", 13).routes[0].provider == "b"
+}
+
+test "retry hints use configured status rules without inferring missing upstream error text" {
+    let cfg = r#"{"providers":[{"provider":"relay","api":["private-fixture"],"preferences":{"key_rules":[{"match":{"status":[401,403]},"duration":-1},{"match":{"status":[429],"keyword":"private-phrase"},"duration":60},{"match":"default","duration":30}]},"sub_channels":[{"engine":"claude"}]},{"provider":"keyless","preferences":{"api_key_cooldown_period":10}},{"provider":"bring","api":["*"],"preferences":{"api_key_cooldown_period":10}}]}"#
+    assert retry_hint(cfg, "relay", 401) == r#"{"reason":"HTTP 401","duration":-1}"#
+    assert retry_hint(cfg, "relay:claude", 429) == r#"{"reason":"HTTP 429","duration":60}"#
+    assert retry_hint(cfg, "relay", 503).is_empty()
+    assert retry_hint(cfg, "relay", 200).is_empty()
+    for name in ["keyless", "bring", "unknown"] { assert retry_hint(cfg, name, 429).is_empty() }
+    let legacy = r#"{"providers":[{"provider":"old","api":"private-fixture","preferences":{"auto_disable_key":{"status_codes":[401],"duration":0,"keywords":["private-error"]},"api_key_cooldown_period":5}}]}"#
+    assert retry_hint(legacy, "old", 401) == r#"{"reason":"HTTP 401","duration":-1}"#
+    assert retry_hint(legacy, "old", 500).is_empty()
+}

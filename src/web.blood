@@ -1,0 +1,137 @@
+namespace zoaholic
+
+priv fn trusted(host: str, rules: Vec<str>) -> bool {
+    for rule in rules {
+        if zoaholic.security.in_network(host, rule) { return true }
+    }
+    false
+}
+
+/// Walk the chain from the authenticated transport peer towards the client.
+/// Headers received directly from an untrusted peer have no effect.
+priv fn client_address(peer: str, request: zoaholic.net.Request, rules: Vec<str>) -> str {
+    if rules.is_empty() || !trusted(peer, rules) { return peer.clone() }
+    let raw = if request.forwarded.is_empty() { request.real_ip.clone() } else { request.forwarded.clone() }
+    let chain = raw.split(",")
+    if chain.len() > 64 { return peer.clone() }
+    let current = peer.clone()
+    while !chain.is_empty() && trusted(current, rules) {
+        let item = chain.pop() ?? break
+        let ip = std.sys.IpAddr.parse(item.trim()) ?? return peer.clone()
+        current = ip.text()
+    }
+    current
+}
+
+priv fn cors(origin: str, allowed: Vec<str>) -> str {
+    if origin.is_empty() || !zoaholic.net.safe_line(origin) { return "" }
+    if !allowed.contains(origin) && !allowed.contains("*") { return "" }
+    let value = if allowed.contains("*") { "*" } else { origin.clone() }
+    let headers = "Access-Control-Allow-Origin: $value\r\nVary: Origin\r\n"
+    headers.push("Access-Control-Allow-Methods: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS\r\n")
+    headers.push("Access-Control-Allow-Headers: authorization, x-api-key, x-goog-api-key, content-type, anthropic-version, anthropic-beta, x-request-id\r\n")
+    headers.push("Access-Control-Max-Age: 600\r\n")
+    headers
+}
+
+priv fn check_health(path: str, app: App, now: i64, mut out: zoaholic.net.Output) needs { std.sys.Clock } {
+    let stamp = zoaholic.json.quote(std.time.format_rfc3339(std.sys.Clock.wall()))
+    if path == "/-/health" {
+        out.json(200, "{\"status\":\"ok\",\"timestamp\":$stamp}")
+        return
+    }
+    let ready = path == "/readyz"
+    let providers = zoaholic.json.items(zoaholic.json.get(app.config, "providers")).len()
+    let keys = zoaholic.json.items(zoaholic.json.get(app.config, "api_keys")).len()
+    let setup = app.identity.is_empty() || keys == 0
+    let broken = ready && !app.healthy
+    let status = if broken { "error" } else if ready && setup { "degraded" } else { "ok" }
+    let database = if app.healthy { "ok" } else { "error" }
+    let uptime = std.num.max(0i64, now - app.started) / 1000
+    let mode = if ready { "readiness" } else { "liveness" }
+    let data = "{\"status\":\"$status\",\"mode\":\"$mode\",\"timestamp\":$stamp,\"version\":\"$VERSION\",\"needs_setup\":$setup,\"checks\":{"
+    data.push("\"startup\":{\"status\":\"ok\",\"startup_completed\":true,\"uptime_seconds\":$uptime},")
+    data.push("\"config\":{\"status\":\"ok\",\"loaded\":true,\"needs_setup\":$setup,\"provider_count\":$providers,\"api_key_count\":$keys},")
+    data.push("\"database\":{\"status\":\"$database\",\"enabled\":true},\"client_manager\":{\"status\":\"ok\",\"initialized\":true},")
+    data.push("\"channel_manager\":{\"status\":\"ok\",\"initialized\":true}}}")
+    out.json(if broken { 503 } else { 200 }, data)
+}
+
+priv fn console_path(path: str) -> bool {
+    match path {
+        "/" | "/index.html" | "/setup" | "/login" | "/admin" | "/settings" | "/channels" |
+        "/playground" | "/plugins" | "/logs" | "/backend-logs" | "/workspace" => true,
+        _ => false,
+    }
+}
+
+priv fn asset_type(name: str) -> str {
+    if name.ends_with(".js") { return "text/javascript; charset=utf-8" }
+    if name.ends_with(".css") { return "text/css; charset=utf-8" }
+    if name.ends_with(".svg") { return "image/svg+xml" }
+    if name.ends_with(".woff2") { return "font/woff2" }
+    if name.ends_with(".woff") { return "font/woff" }
+    if name.ends_with(".ttf") { return "font/ttf" }
+    if name.ends_with(".png") { return "image/png" }
+    if name.ends_with(".webp") { return "image/webp" }
+    ""
+}
+
+priv fn serve_static(path: str, root: str, mut out: zoaholic.net.Output) needs { std.sys.Fs } {
+    let page = console_path(path)
+    let file = "index.html"
+    let mime = "text/html; charset=utf-8"
+    let extra = ""
+    if !page {
+        let parts = path.split("/")
+        let public = path == "/zoaholic.png"
+        if !public {
+            if parts.len() != 3 || (parts[1] != "assets" && parts[1] != "icons") ||
+                parts[2].is_empty() || parts[2].starts_with(".") {
+                out.problem(404, "Not found")
+                return
+            }
+            let dir = std.path.join(root, parts[1])
+            let stat = std.sys.Fs.stat(dir) catch { std.sys.IoError { .. } => { out.problem(404, "Not found"); return } }
+            if !(stat.kind is .Dir) { out.problem(404, "Not found"); return }
+        }
+        file = path[1..path.len()].clone()
+        mime = asset_type(file)
+        if mime.is_empty() { out.problem(404, "Not found"); return }
+        if path.starts_with("/assets/") {
+            extra = "Cache-Control: public, max-age=31536000, immutable\r\n"
+        } else { extra = "Cache-Control: public, max-age=3600\r\n" }
+    }
+    let name = std.path.join(root, file)
+    let data = std.sys.Fs.read_regular_bounded_nofollow(name, 16777216) catch {
+        std.sys.IoError { .. } => {
+            if page { out.problem(503, "Console not built. Run the frontend build or set STATIC_DIR.") }
+            else { out.problem(404, "Not found") }
+            return
+        },
+    }
+    out.reply(200, mime, data.view_of(), extra)
+}
+
+priv fn recent(times: Vec<i64>, now: i64) -> Vec<i64> {
+    let fresh: Vec<i64> = []
+    for t in times { if t > now - 600000 { fresh.push(t) } }
+    fresh
+}
+
+priv fn locked(failures: Map<str, Vec<i64>>, ip: str, now: i64) -> bool {
+    if failures.get_view(ip) is .Some(times) { return recent(times, now).len() >= 6 }
+    false
+}
+
+priv fn login_result(mut failures: Map<str, Vec<i64>>, ip: str, now: i64, ok: bool) {
+    let old = failures.remove(ip) ?? []
+    if ok { return }
+    let times = recent(old, now)
+    times.push(now)
+    if failures.len() >= 4096 {
+        let first = failures.keys_view()[0].clone()
+        let _ = failures.remove(first)
+    }
+    failures.insert(ip.clone(), times)
+}

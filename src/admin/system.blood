@@ -1,0 +1,80 @@
+namespace zoaholic.admin
+
+priv fn system_route(request: Request, clients: Vec<zoaholic.oauth.Client>) -> Reply {
+    let method = request.method
+    let path = request.path
+    if method == "GET" && path == "/v1/system/version" {
+        let features = r#"{"self_update":false,"dynamic_plugins":false,"workspace_document":"api.json","oauth_export":false,"oauth_quota":false,"oauth_json_import":true,"oauth_service_accounts":false,"log_raw_payloads":false,"proxy_key_template":false}"#
+        let engines = browser_engines(clients)
+        let visible = zoaholic.json.set(features, "oauth_refresh_engines", request.refresh_engines)
+        visible = zoaholic.json.set(visible, "oauth_browser", if engines.is_empty() { "false" } else { "true" })
+        visible = zoaholic.json.set(visible, "oauth_browser_engines", std.json.encode(engines))
+        visible = zoaholic.json.set(visible, "log_retention_rows", "${request.retain}")
+        return ok(zoaholic.json.set(r#"{"version":"1.8.0-blood","deploy_type":"native"}"#, "capabilities", visible))
+    }
+    if path == "/v1/system/update" || path == "/v1/system/check-update" {
+        return problem(501, "Native releases are managed by the deployment operator")
+    }
+    problem(404, "Unknown system endpoint")
+}
+
+/// A virtual configuration document has the same credentials and policy as
+/// the authenticated configuration API. No request path reaches a filesystem.
+priv fn workspace_entry(content: str, now: i64) -> str {
+    let timestamp = std.time.format_rfc3339(std.time.Timestamp { ns: now * 1_000_000_000 })
+    "{\"name\":\"api.json\",\"path\":\"api.json\",\"is_dir\":false,\"size\":${content.len()},\"modified_at\":${zoaholic.json.quote(timestamp)},\"permissions\":\"rw\",\"is_text\":true,\"language\":\"json\"}"
+}
+
+priv fn workspace_route(request: Request) -> Reply {
+    let method = request.method
+    let path = request.path
+    let query = request.query
+    let body = request.body
+    let config = request.config
+    let now = request.now
+    if method == "GET" {
+        let file = zoaholic.json.text(query, "path")
+        let content = std.json.format_pretty(cleaned_config(config)) ?? return problem(503, "Invalid configuration")
+        let entry = workspace_entry(content, now)
+        if path == "/v1/workspace/tree" && file.is_empty() {
+            return ok("{\"path\":\"\",\"entries\":[$entry],\"total\":1}")
+        }
+        if file != "api.json" { return problem(403, "Only the api.json virtual document is accessible") }
+        if path == "/v1/workspace/download" { return ok(move content) }
+        if path == "/v1/workspace/read" {
+            let rows = zoaholic.json.set(entry, "line_count", "${content.lines().len()}")
+            return ok(zoaholic.json.set(rows, "content", zoaholic.json.quote(content)))
+        }
+    }
+    if method == "POST" && path == "/v1/workspace/write" {
+        if !object_valid(body) || zoaholic.json.text(body, "path") != "api.json" { return problem(403, "Permission denied") }
+        let input = zoaholic.json.text(body, "content")
+        if input.len() > 1_048_576 { return problem(413, "Document exceeds 1 MiB") }
+        if !object_valid(input) { return problem(400, "Expected a JSON configuration object") }
+        // A document is a full snapshot, unlike the partial settings API.
+        // Omission removes a preference, and unrelated top-level data round
+        // trips exactly. Reuse the same ID and parent protection as the API.
+        let candidate = public_fields(input)
+        if !zoaholic.json.get(input, "replace_all").is_empty() || !zoaholic.json.get(input, "force_shrink").is_empty() {
+            return problem(400, "Update options are not configuration fields")
+        }
+        for section in ["providers", "api_keys"] {
+            let raw = zoaholic.json.get(input, section)
+            if !raw.starts_with("[") { return problem(400, "$section must be an array") }
+            let old = zoaholic.json.items(zoaholic.json.get(config, section))
+            let new_count = zoaholic.json.items(raw).len()
+            if old.len() > 2 && new_count + 1 < old.len() {
+                return problem(400, "Use the configuration API for bulk removals")
+            }
+            let updated = update_list(config, input, section, true)
+            if updated.status != 200 { return updated }
+            candidate = zoaholic.json.set(candidate, section, zoaholic.json.get(updated.config, section))
+        }
+        let result = save_candidate(candidate, ok("{}"))
+        if result.status != 200 { return result }
+        let content = std.json.format_pretty(result.config) ?? return problem(400, "Invalid generated configuration")
+        result.body = zoaholic.json.set(workspace_entry(content, now), "message", r#""Configuration saved""#)
+        return result
+    }
+    problem(403, "Host files cannot be accessed through the console")
+}

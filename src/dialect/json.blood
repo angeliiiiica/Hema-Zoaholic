@@ -1,0 +1,153 @@
+namespace zoaholic.dialect
+
+// A missing field stays distinct from an explicit zero or null. Traversal
+// borrows the parsed document, including large base64 strings and schemas.
+@derive(Copy)
+pub struct Node {
+    priv raw: Option<view std.json.Value> = .None
+}
+
+priv fn node(v: std.json.Value) -> Node from { v } { Node { raw: .Some(v) } }
+
+pub fn Node.get(n: Node, key: str) -> Node from { n } {
+    if n.raw is .Some(v) { return Node { raw: v.get_view(key) } }
+    Node {}
+}
+
+pub fn Node.either(n: Node, key: str, alt: str) -> Node from { n } {
+    let first = n.get(key)
+    if first.present() { first } else { n.get(alt) }
+}
+
+pub fn Node.at(n: Node, pos: u64) -> Node from { n } {
+    if n.raw is .Some(v) { return Node { raw: v.at_view(pos) } }
+    Node {}
+}
+
+pub fn Node.present(n: Node) -> bool { n.raw.is_some() }
+pub fn Node.exists(n: Node) -> bool {
+    if n.raw is .Some(v) { return !v.is_null() }
+    false
+}
+
+pub fn Node.array(n: Node) -> bool {
+    if n.raw is .Some(v) { return v.is_array() }
+    false
+}
+
+pub fn Node.object(n: Node) -> bool {
+    if n.raw is .Some(v) { return v.is_object() }
+    false
+}
+
+pub fn Node.string(n: Node) -> bool {
+    if n.raw is .Some(v) { return v.is_str() }
+    false
+}
+
+// Only arrays have iterable indices. Strings report their byte length in
+// std.json.Value.len(), which must never drive an array loop.
+pub fn Node.count(n: Node) -> u64 {
+    if n.raw is .Some(v) {
+        if v.is_array() { return v.len() }
+    }
+    0
+}
+
+pub fn Node.keys(n: Node) -> Vec<str> {
+    if n.raw is .Some(v) {
+        if v is .Object { keys, .. } { return keys.view_of().to_vec() }
+    }
+    []
+}
+
+pub fn Node.boolean(n: Node) -> bool {
+    if n.raw is .Some(v) { return v.as_bool() ?? false }
+    false
+}
+
+pub fn Node.integer(n: Node) -> i64 {
+    if n.raw is .Some(v) {
+        if v.as_i64() is .Some(i) { return i }
+        if v.as_str_view() is .Some(s) { return (try std.num.parse_i64(s)).ok() ?? 0 }
+    }
+    0
+}
+
+pub fn Node.value(n: Node) -> str {
+    if n.raw is .Some(v) { return v.as_str() ?? "" }
+    ""
+}
+
+pub fn Node.text(n: Node, key: str) -> str { n.get(key).value() }
+
+pub fn Node.as_text(n: Node) -> str {
+    if n.raw is .Some(v) {
+        if v.is_str() { return v.as_str() ?? "" }
+        if !v.is_null() { return v.encode() }
+    }
+    ""
+}
+
+pub fn Node.json(n: Node) -> std.json.Value {
+    if n.raw is .Some(v) { return v.to_owned() }
+    .Null
+}
+
+// Gemini CLI and Antigravity wrap a native GenerateContentResponse
+// in a transport envelope. Do not surface its outer metadata downstream.
+priv fn provider_payload(root: Node, source: str) -> Node from { root } {
+    if source == "gemini" && root.get("response").object() { return root.get("response") }
+    root
+}
+
+priv fn parse_json(text: str) -> std.json.Value {
+    (try std.json.Value.parse(text)).ok() ?? .Null
+}
+
+priv fn obj(move entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    for pair in move entries {
+        keys.push(pair.0)
+        values.push(pair.1)
+    }
+    .Object { keys, values }
+}
+
+priv fn list(move values: Vec<std.json.Value>) -> std.json.Value { .List(values.items) }
+priv fn num(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+priv fn index_num(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+priv fn string(s: str) -> std.json.Value { .Str(s.clone()) }
+
+// Replace every spelling of a key, including duplicate JSON members. This
+// avoids exposing an upstream model through a first-key-wins JSON client.
+priv fn patch(n: Node, omit: Vec<str>, move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let result: Vec<(str, std.json.Value)> = []
+    if n.raw is .Some(v) {
+        if v is .Object { keys, values } {
+            for i in 0..v.len() {
+                let key = keys.get(i)
+                if omit.contains(key) { continue }
+                let replace = for field in fields {
+                    if key == field.0 { break true }
+                } else { false }
+                if !replace { result.push((key.clone(), values.get(i).clone())) }
+            }
+        }
+    }
+    result.append_move(move fields)
+    obj(move result)
+}
+
+priv fn copy_field(mut fields: Vec<(str, std.json.Value)>, key: str, n: Node) {
+    if n.exists() { fields.push((key.clone(), n.json())) }
+}
+
+priv fn fallback(first: str, second: str) -> str {
+    if first.is_empty() { second.clone() } else { first.clone() }
+}
+
+priv fn supported(name: str) -> bool {
+    name == "chat" || name == "claude" || name == "gemini" || name == "responses"
+}

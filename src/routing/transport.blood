@@ -1,0 +1,543 @@
+namespace zoaholic.routing
+
+@derive(Copy, Default, std.Json)
+pub struct Timeouts {
+    pub model_timeout: i64 = 600
+    pub stream_header_timeout: i64 = 60
+    pub keepalive_interval: i64 = 15
+}
+
+priv fn seconds_from_env(key: str, fallback: i64) -> i64 needs { std.sys.Env } {
+    let text = std.sys.Env.var(key) ?? return fallback
+    std.num.parse_i64(text.trim()) ?? fallback
+}
+
+/// Environment defaults remain outside the stored configuration. Explicit
+/// channel and global values, including a zero heartbeat, take precedence.
+pub fn env_timeouts() -> Timeouts needs { std.sys.Env } {
+    let net = seconds_from_env("TIMEOUT", 600)
+    Timeouts {
+        model_timeout: if net > 0 { net } else { 600 },
+        stream_header_timeout: seconds_from_env("STREAM_HEADER_TIMEOUT", 60),
+        keepalive_interval: seconds_from_env("KEEPALIVE_INTERVAL", 15),
+    }
+}
+
+pub struct Request {
+    pub model: str
+    pub dialect: str = "chat"
+    pub path: str = "/v1/chat/completions"
+    pub stream: bool = false
+    pub estimate: i64 = 0
+    pub timeouts: Timeouts = Timeouts {}
+    pub allow_delegation: bool = true
+}
+
+/// A request-scoped upstream attempt. Headers may contain credentials and
+/// must never be included in a log entry, snapshot or client-facing error.
+@derive(Default)
+pub struct Route {
+    pub provider: str = ""
+    pub model: str = ""
+    pub provider_key_index: i64 = -1
+    pub dialect: str = ""
+    pub engine: str = ""
+    pub url: str = ""
+    pub headers: str = "{}"
+    pub proxy: str = ""
+    pub aws_region: str = ""
+    pub aws_userpwd: str = ""
+    pub timeout_ms: i64 = 600_000
+    pub header_ms: i64 = 60_000
+    pub keepalive_ms: i64 = 15_000
+    pub stream: bool = false
+    priv requested: str = ""
+    priv pool: str = ""
+    priv key_ref: str = ""
+    priv key_cursor: u64 = 0
+    priv byok: bool = false
+    priv tools: bool = true
+    priv retry: bool = true
+    pub preferences: str = "{}"
+    priv prices: str = "{}"
+    priv prefix: str = ""
+    priv project: str = ""
+    priv channel_cooldown: i64 = 0
+    priv final_key: bool = true
+    priv fixed_url: bool = false
+    priv count_tokens: bool = false
+    priv responses_subpath: bool = false
+    priv queued: bool = false
+    priv estimate: i64 = 0
+    priv filter_options: Option<str> = .None
+}
+
+@derive(Default)
+pub struct Plan {
+    pub status: i32 = 404
+    pub error: str = "No matching upstream provider"
+    pub routes: Vec<Route> = []
+    priv attempts: u64 = 0
+    priv delegated_limits: Vec<Limit> = []
+}
+
+pub fn supported_engines() -> str {
+    r#"["openai","openai-responses","aws","fal","codex","gemini-cli","claude-code","antigravity","openai-image","claude","gemini","openrouter","azure","grok","cloudflare","vertex-gemini","vertex-claude","passthrough"]"#
+}
+
+priv fn engine_for(ch: Channel, model: str) -> str {
+    let e = ch.engine
+    if e == "openai" || e == "chat" || e == "openai-compatible" { return "openai" }
+    if e == "responses" || e == "openai_responses" { return "openai-responses" }
+    if e == "anthropic" { return "claude" }
+    if e == "vertex" {
+        if lower(model).contains("claude") { return "vertex-claude" }
+        return "vertex-gemini"
+    }
+    if e == "google" { return "gemini" }
+    if !texts(supported_engines()).contains(e) { return "" }
+    e.clone()
+}
+
+priv fn native_suffix(path: str) -> str {
+    for root in ["/v1/messages", "/v1/responses"] {
+        if path.starts_with("$root/") { return path[root.len()..path.len()].clone() }
+    }
+    ""
+}
+
+/// These are POST-only operations. Preserve just the validated suffix of
+/// a native endpoint. Neither the client authority nor its query follows.
+pub fn passthrough_path(path: str) -> bool {
+    if path.len() > 1024 { return false }
+    let suffix = native_suffix(path)
+    if suffix.is_empty() {
+        return match path {
+            "/v1/images/generations" | "/v1/images/edits" | "/v1/embeddings" |
+            "/v1/moderations" | "/v1/audio/speech" | "/v1/audio/transcriptions" |
+            "/v1/audio/translations" => true,
+            _ => false,
+        }
+    }
+    if suffix.contains("..") { return false }
+    for segment in suffix[1..suffix.len()].clone().split("/") {
+        if segment.is_empty() || segment.len() > 255 || segment == "." { return false }
+        for i in 0..segment.len() {
+            let b = segment.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' && b != '~' && b != ':' { return false }
+        }
+    }
+    true
+}
+
+pub fn passthrough_stream(path: str, requested: bool) -> bool {
+    requested && !path.starts_with("/v1/responses/") && !path.ends_with("/count_tokens")
+}
+
+priv fn output_dialect(engine: str, incoming: str, path: str) -> str {
+    if engine.is_empty() { return "" }
+    if incoming == "passthrough" {
+        if !passthrough_path(path) { return "" }
+        if engine == "aws" || engine == "fal" || engine == "gemini-cli" || engine == "antigravity" { return "" }
+        if path.starts_with("/v1/messages/") {
+            if engine == "claude" || engine == "claude-code" || engine == "passthrough" { return "passthrough" }
+            return ""
+        }
+        if path.starts_with("/v1/responses/") {
+            if engine == "openai-responses" || engine == "codex" || engine == "grok" ||
+               engine == "azure" || engine == "passthrough" ||
+               (engine == "openai" && path == "/v1/responses/compact") { return "passthrough" }
+            return ""
+        }
+        if engine == "gemini" || engine == "claude" || engine == "claude-code" || engine == "codex" || engine.starts_with("vertex") { return "" }
+        return "passthrough"
+    }
+    if engine == "passthrough" { return incoming.clone() }
+    if engine == "claude" || engine == "claude-code" || engine == "vertex-claude" || engine == "aws" { return "claude" }
+    if engine == "gemini" || engine == "vertex-gemini" || engine == "gemini-cli" || engine == "antigravity" { return "gemini" }
+    if engine == "openai-responses" || engine == "codex" || engine == "azure" || engine == "grok" { return "responses" }
+    "chat"
+}
+
+priv fn safe_text(s: str) -> bool {
+    for b in 0..s.len() {
+        if s.byte(b) < 32 || s.byte(b) == 127 { return false }
+    }
+    true
+}
+
+priv fn valid_header_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 256 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }
+    }
+    true
+}
+
+priv fn reserved(name: str) -> bool {
+    // Framing, authority and proxy headers belong to the transport.
+    for forbidden in ["host", "connection", "proxy-authorization", "transfer-encoding", "content-length",
+                      "proxy-connection", "te", "trailer", "upgrade", "expect", "keep-alive"] {
+        if name == forbidden { return true }
+    }
+    false
+}
+
+priv fn header_value(raw: str) -> str {
+    if is_array(raw) { return std.text.join(texts(raw), ",") }
+    if raw.starts_with("\"") { return zoaholic.json.unquote(raw) }
+    if is_object(raw) || absent(raw) { return "" }
+    raw.clone()
+}
+
+priv fn with_headers(base: str, custom: str) -> str {
+    let out = base.clone()
+    for field in zoaholic.json.fields(custom) {
+        let key = lower(field.key)
+        if !valid_header_name(field.key) || reserved(key) || absent(field.value) { continue }
+        let value = header_value(field.value)
+        if !safe_text(value) { continue }
+        let name = field.key.clone()
+        for prior in zoaholic.json.fields(out) {
+            if lower(prior.key) == key { name = prior.key.clone()
+                break
+            }
+        }
+        if lower(value) == "null" { out = zoaholic.json.remove(out, name) }
+        else { out = zoaholic.json.set(out, name, zoaholic.json.quote(value)) }
+    }
+    out
+}
+
+priv fn authentication(ch: Channel, engine: str, dialect: str, key: str) -> str {
+    if !safe_text(key) { return "" }
+    let headers = r#"{"Content-Type":"application/json"}"#
+    if engine == "claude" || (engine == "passthrough" && dialect == "claude") {
+        headers = zoaholic.json.set(headers, "anthropic-version", r#""2023-06-01""#)
+        if !key.is_empty() { headers = zoaholic.json.set(headers, "x-api-key", zoaholic.json.quote(key)) }
+    } else if !key.is_empty() {
+        if engine == "fal" {
+            headers = zoaholic.json.set(headers, "Authorization", zoaholic.json.quote("Key $key"))
+        } else if engine == "azure" {
+            headers = zoaholic.json.set(headers, "api-key", zoaholic.json.quote(key))
+        } else if engine == "gemini" || (engine == "passthrough" && dialect == "gemini") ||
+                  (engine == "vertex-gemini" && ch.project.is_empty()) {
+            headers = zoaholic.json.set(headers, "x-goog-api-key", zoaholic.json.quote(key))
+        } else {
+            let token = key.clone()
+            if key.starts_with("org-") && (try key.split_once(":")).ok() is .Some(parts) {
+                headers = zoaholic.json.set(headers, "OpenAI-Organization", zoaholic.json.quote(parts.before))
+                token = parts.after.clone()
+            }
+            headers = zoaholic.json.set(headers, "Authorization", zoaholic.json.quote("Bearer $token"))
+        }
+    }
+    with_headers(headers, zoaholic.json.get(ch.prefs, "headers"))
+}
+
+priv fn clean_base(base: str) -> str {
+    let end = base.len()
+    while end > 0 && base.byte(end - 1) == '/' { end -= 1 }
+    let endpoint = base[0..end].clone()
+    for suffix in ["/chat/completions", "/messages", "/responses", "/models", "/images/generations", "/images/edits", "/videos/generations"] {
+        if endpoint.ends_with(suffix) { return endpoint[0..endpoint.len() - suffix.len()].clone() }
+    }
+    endpoint
+}
+
+priv fn valid_base(base: str) -> bool {
+    if !safe_text(base) || base.contains(" ") || base.contains("\\") || base.is_empty() { return false }
+    let parts = base.split_once("://") ?? return false
+    if parts.before != "http" && parts.before != "https" { return false }
+    let host = parts.after.split("/")[0]
+    if host.is_empty() || host.contains("@") || host.starts_with("?") || host.starts_with("#") { return false }
+    let hash = base.find("#") ?? return true
+    hash == base.len() - 1
+}
+
+priv fn safe_label(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    for i in 0..name.len() {
+        if name.byte(i) != '-' && !std.text.is_ascii_alnum(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn default_base(ch: Channel, engine: str) -> str {
+    if !ch.base.is_empty() { return ch.base.clone() }
+    if engine == "fal" { return "https://fal.run" }
+    if engine == "aws" { return "https://bedrock-runtime.${aws_location(ch)}.amazonaws.com" }
+    if engine == "openrouter" { return "https://openrouter.ai/api/v1" }
+    if engine == "claude" { return "https://api.anthropic.com/v1" }
+    if engine == "gemini" { return "https://generativelanguage.googleapis.com/v1beta" }
+    if engine == "azure" { return "https://{resource}.openai.azure.com" }
+    if oauth_engine(engine) { return oauth_base(engine) }
+    if engine == "cloudflare" {
+        if !safe_label(ch.account) { return "" }
+        return "https://api.cloudflare.com/client/v4/accounts/${ch.account}/ai/v1"
+    }
+    if engine.starts_with("openai") { return "https://api.openai.com/v1" }
+    ""
+}
+
+priv fn component(value: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, value, .Component)
+    out
+}
+
+priv fn path_for(ch: Channel, engine: str, base: str, dialect: str, req: Request, model: str, stream: bool, account: Account) -> str {
+    let path = req.path
+    if !valid_base(base) || base.contains("{resource}") { return "" }
+    let fixed = base.ends_with("#")
+    let root = if fixed { base[0..base.len() - 1].clone() } else { base.clone() }
+    let query = ""
+    if (try root.split_once("?")).ok() is .Some(parts) {
+        root = parts.before.clone()
+        query = parts.after.clone()
+    }
+    if fixed {
+        let extra = native_suffix(path)
+        if !extra.is_empty() && dialect == "passthrough" {
+            if root.ends_with("/") { root = root[0..root.len() - 1].clone() }
+            root.push(extra)
+        }
+        if !query.is_empty() { root.push("?$query") }
+        return root
+    }
+    root = clean_base(root)
+    if engine == "azure" {
+        if !root.ends_with("/openai/v1") { root.push("/openai/v1") }
+        let version = zoaholic.json.text(ch.prefs, "api_version").trim()
+        if !version.is_empty() && query.is_empty() { query = "api-version=${component(version)}" }
+    }
+    let suffix = ""
+    if path == "/v1/models" { suffix = "/models" }
+    else if engine == "fal" { return fal_url(ch, root, model) }
+    else if engine == "aws" {
+        if model.is_empty() || model == "." || model == ".." { return "" }
+        let action = if stream { "invoke-with-response-stream" } else { "invoke" }
+        suffix = "/model/${component(model)}/$action"
+    } else if dialect == "passthrough" {
+        suffix = path[3..path.len()].clone()
+    } else if grok_media(engine, model) {
+        let id = lower(model)
+        suffix = if id.contains("video") { "/videos/generations" }
+                 else if id.contains("edit") { "/images/edits" } else { "/images/generations" }
+    } else if engine == "openai-image" { suffix = "/images/generations" }
+    else if engine == "gemini-cli" || engine == "antigravity" {
+        for action in ["/v1internal:generateContent", "/v1internal:streamGenerateContent", "/v1internal"] {
+            if root.ends_with(action) { root = root.strip_suffix(action) ?? root.clone() }
+        }
+        suffix = if stream { "/v1internal:streamGenerateContent" } else { "/v1internal:generateContent" }
+        let params: Vec<str> = []
+        for item in query.split("&") {
+            let name = lower(item.split("=")[0])
+            if !item.is_empty() && name != "key" && name != "alt" { params.push(item.clone()) }
+        }
+        if stream { params.push("alt=sse") }
+        query = std.text.join(params, "&")
+    } else if dialect == "gemini" || engine.starts_with("vertex-") {
+        let id = model.strip_prefix("models/") ?? model.clone()
+        if id == "." || id == ".." || id.is_empty() { return "" }
+        let action = if stream { "streamGenerateContent" } else { "generateContent" }
+        if engine.starts_with("vertex-") {
+            let publisher = if engine == "vertex-claude" { "anthropic" } else { "google" }
+            if !account.project.is_empty() {
+                let location_name = if ch.location.is_empty() { "global" } else { ch.location.clone() }
+                if !safe_label(account.project) || !safe_label(location_name) { return "" }
+                suffix.push("/projects/${account.project}/locations/$location_name")
+            } else if engine == "vertex-claude" || account.bound { return "" }
+            suffix.push("/publishers/$publisher")
+            if engine == "vertex-claude" {
+                action = if stream { "streamRawPredict" } else { "rawPredict" }
+            }
+        }
+        suffix.push("/models/${component(id)}:$action")
+        if stream && dialect == "gemini" {
+            if !query.is_empty() { query.push("&") }
+            query.push("alt=sse")
+        }
+    } else if dialect == "claude" { suffix = "/messages" }
+    else if dialect == "responses" { suffix = "/responses" }
+    else { suffix = "/chat/completions" }
+    if !query.is_empty() { suffix.push("?$query") }
+    "$root$suffix"
+}
+
+pub fn caller_preferences(access: Access) -> str {
+    if access.chain.is_empty() { return "{}" }
+    access.chain[access.chain.len() - 1].prefs.clone()
+}
+
+priv fn preferred(local: str, global: str, key: str) -> str {
+    let value = zoaholic.json.text(local, key).trim()
+    if !value.is_empty() { value } else { zoaholic.json.text(global, key).trim() }
+}
+
+priv fn field_timeout(prefs: str, field: str) -> str {
+    let raw = zoaholic.json.get(prefs, field)
+    if absent(raw) && field == "stream_header_timeout" { return zoaholic.json.get(prefs, "header_timeout") }
+    raw
+}
+
+priv fn timeout_value(raw: str, name: str) -> Option<f64> {
+    if absent(raw) { return .None }
+    if !is_object(raw) { return (try std.num.parse_f64(raw)).ok() }
+    let exact = lower(name)
+    let fragment = ""
+    let fallback = ""
+    for pair in zoaholic.json.fields(raw) {
+        let key = lower(pair.key)
+        if key == "default" { fallback = pair.value.clone() }
+        else if key == exact { return (try std.num.parse_f64(pair.value)).ok() }
+        else if fragment.is_empty() && !key.is_empty() && exact.contains(key) { fragment = pair.value.clone() }
+    }
+    if !fragment.is_empty() { return (try std.num.parse_f64(fragment)).ok() }
+    (try std.num.parse_f64(fallback)).ok()
+}
+
+priv fn duration_ms(local: str, global: str, field: str, req: Request, model: str, fallback: f64) -> i64 {
+    let name = req.model
+    let raw = field_timeout(local, field)
+    let inherited = field_timeout(global, field)
+    let seconds = if absent(raw) || raw == "{}" {
+        timeout_value(inherited, name) ?? (timeout_value(inherited, model) ?? fallback)
+    } else {
+        timeout_value(raw, name) ?? (timeout_value(raw, model) ?? (timeout_value(inherited, model) ?? fallback))
+    }
+    if seconds <= 0.0 || !seconds.is_finite() { return 0 }
+    std.num.clamp(seconds * 1000.0, 1.0, 2_147_483_647.0).to_i64()
+}
+
+priv fn make_route(ch: Channel, secret: str, global: str, req: Request, upstream: str,
+                   now_ms: i64 = 0, oauth: str = "{}") -> Option<Route> {
+    let engine = engine_for(ch, upstream)
+    if engine.is_empty() { return .None }
+    let imagine = grok_media(engine, upstream)
+    let dialect = if req.path == "/v1/models" { "models" }
+                  else if imagine && req.dialect != "passthrough" { "chat" }
+                  else { output_dialect(engine, req.dialect, req.path) }
+    if dialect.is_empty() { return .None }
+    let .Some(account) = resolve_account(ch, engine, secret, oauth, now_ms / 1000) else { return .None }
+    let base = default_base(ch, engine)
+    if account.bound {
+        let official = oauth_base(engine)
+        if !official_base(base, engine) && !(imagine && clean_base(base) == GROK_MEDIA_BASE) { return .None }
+        base = official
+    }
+    if imagine && clean_base(base) == oauth_base("grok") { base = GROK_MEDIA_BASE }
+    if engine == "claude-code" && clean_base(base) == "https://api.anthropic.com" {
+        base = oauth_base(engine)
+    }
+    let key = account.token.clone()
+    if engine == "azure" && (try secret.split_once(":")).ok() is .Some(pair) {
+        // The resource label must never let a caller choose an arbitrary host.
+        if !safe_label(pair.before) || pair.after.is_empty() { return .None }
+        base = base.replace("{resource}", pair.before)
+        key = pair.after.clone()
+    }
+    if engine == "cloudflare" && base.contains("{account_id}") {
+        if !safe_label(ch.account) { return .None }
+        base = base.replace("{account_id}", ch.account)
+    }
+    let streaming = if (engine == "fal" || engine == "openai-image" || imagine) && dialect == "chat" { false }
+                    else if dialect == "passthrough" { passthrough_stream(req.path, req.stream) }
+                    else if dialect == "models" { req.stream }
+                    else if engine == "codex" { true }
+                    else { configured_stream(ch.prefs, global, req, upstream) }
+    let url = path_for(ch, engine, base, dialect, req, upstream, streaming, account)
+    let auth_dialect = if dialect == "passthrough" && req.path.starts_with("/v1/messages/") { "claude" } else { dialect.clone() }
+    let headers = if engine == "aws" { "{}" }
+                  else if account.bound || (oauth_engine(engine) && !(engine == "vertex-gemini" && ch.project.is_empty())) {
+                      account_headers(engine, account)
+                  } else { authentication(ch, engine, auth_dialect, key) }
+    if url.is_empty() || headers.is_empty() { return .None }
+    let net = duration_ms(ch.prefs, global, "model_timeout", req, upstream, req.timeouts.model_timeout.to_f64())
+    let head = duration_ms(ch.prefs, global, "stream_header_timeout", req, upstream, req.timeouts.stream_header_timeout.to_f64())
+    let beat = duration_ms(ch.prefs, global, "keepalive_interval", req, upstream, req.timeouts.keepalive_interval.to_f64())
+    let cooldown = zoaholic.json.integer(global, "cooldown_period", 300)
+    let is_queued = engine == "fal" && queued(ch, upstream)
+    let route = Route {
+        provider: ch.name.clone(), provider_key_index: ch.indices.lookup(secret) ?? -1, pool: ch.pool.clone(), engine, headers, url, dialect, stream: streaming,
+        requested: req.model.clone(), model: upstream.clone(), byok: ch.byok, tools: ch.tools,
+        key_ref: if ch.byok { "" } else { key_reference(ch.pool, secret) },
+        preferences: ch.prefs.clone(), prices: zoaholic.json.get(global, "model_price"), prefix: ch.prefix.clone(),
+        proxy: if account.bound { "" } else { preferred(ch.prefs, global, "proxy") },
+        project: account.project.clone(), fixed_url: base.ends_with("#"),
+        queued: is_queued, count_tokens: req.path.ends_with("/count_tokens"),
+        responses_subpath: req.path.starts_with("/v1/responses/"),
+        filter_options: plugin_options(ch.prefs, global, "post_body_parameter_filter"),
+        timeout_ms: if net == 0 { 600_000 } else { net },
+        header_ms: std.num.min(head, net), keepalive_ms: if beat < net { beat } else { 0 },
+        channel_cooldown: std.num.clamp(cooldown, 0, 31_536_000) * 1000,
+    }
+    if route.engine == "aws" && !sign_bedrock(mut route, ch, secret) { return .None }
+    .Some(route)
+}
+
+/// Admin-only probe. Callers separately enforce their administrative
+/// outbound-host policy; this function does not perform network I/O.
+pub fn preview(provider_json: str, req: Request, now_ms: i64 = 0, oauth: str = "{}", config: str = "{}") -> Option<Route> {
+    let local = local_keys(config)
+    if !safe_provider(local, provider_json) || private_identifier(local, req.model) { return .None }
+    let name = zoaholic.json.text(provider_json, "provider")
+    let ch = build_channel(provider_json, name, name)
+    if ch.byok || ch.secrets.is_empty() { return .None }
+    let upstream = lookup(ch, req.model)
+    if upstream.is_empty() { upstream = req.model.clone() }
+    let .Some(route) = make_route(ch, ch.secrets[0], "{}", req, upstream, now_ms, oauth) else { return .None }
+    if !outbound_allowed(local, route) { return .None }
+    .Some(route)
+}
+
+priv fn may_discover(access: Access, ch: Channel) -> bool {
+    if !ch.byok || !usable(access, ch) || ch.models.len() != 1 || !ch.models.contains("*") { return false }
+    let wildcard = "${ch.name}/*"
+    for policy in access.chain {
+        if policy.exclusions.contains("*") || policy.exclusions.contains(wildcard) ||
+            (!policy.models.contains("all") && !policy.models.contains(wildcard)) { return false }
+    }
+    true
+}
+
+pub fn discovery(config: str, access: Access) -> Vec<Route> {
+    let out: Vec<Route> = []
+    if access.byok.is_empty() { return out }
+    let inv = inventory(config)
+    if local_token(inv.local, access.byok) { return out }
+    for ch in inv.channels {
+        if may_discover(access, ch) &&
+            make_route(ch, access.byok, access.global_prefs, Request { model: "", path: "/v1/models" }, "") is .Some(route) {
+            if outbound_allowed(inv.local, route) { out.push(route) }
+        }
+    }
+    out
+}
+
+pub fn models_with_discovery(config: str, access: Access, dialect: str, replies: Vec<str>) -> str {
+    let inv = inventory(config)
+    let names = all_visible_names(config, inv, access)
+    let routes = discovery(config, access)
+    for i in 0..std.num.min(routes.len(), replies.len()) {
+        let reply = replies[i]
+        if reply.is_empty() || !zoaholic.json.valid(reply) { continue }
+        let data = zoaholic.json.get(reply, "data")
+        if !is_array(data) { data = zoaholic.json.get(reply, "models") }
+        let values = zoaholic.json.items(data)
+        for ch in inv.channels {
+            if ch.name != routes[i].provider || !may_discover(access, ch) { continue }
+            for item in values {
+                let upstream = zoaholic.json.text(item, "id")
+                if upstream.is_empty() { upstream = zoaholic.json.text(item, "name") }
+                if upstream.starts_with("models/") { upstream = upstream[7..upstream.len()].clone() }
+                if !safe_text(upstream) || upstream.is_empty() || upstream.len() > 1024 || upstream.contains("*") { continue }
+                let name = if upstream.starts_with(ch.prefix) { upstream.clone() } else { "${ch.prefix}$upstream" }
+                if permits(inv, access, ch, name, name, upstream, false) { names.push(name) }
+            }
+            break
+        }
+    }
+    present_names(names, dialect)
+}

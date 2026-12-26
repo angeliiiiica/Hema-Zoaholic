@@ -1,0 +1,26 @@
+Package {
+    name: "zoaholic"
+    entry: "zoaholic.main"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio, .Net]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio, .Net]
+    toolchain: "0.0.23"
+    deps: [
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["zh_*"]
+        common: Link {
+            c_sources: ["native/crypto.c", "native/sqlite.c", "native/remote.c", "native/d1.c", "native/transport.c"]
+            c_flags: ["-std=c17"]
+            libs: ["curl", "sqlite3"]
+        }
+        linux: Link { libs: ["crypto", "dl"] }
+    } }
+}

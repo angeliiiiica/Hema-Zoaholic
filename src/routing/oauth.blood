@@ -1,0 +1,117 @@
+namespace zoaholic.routing
+
+/// Dedicated OAuth engines use provider-scoped account identifiers. Any raw
+/// access token must be marked explicitly to avoid forwarding an account ID.
+pub fn oauth_engine(engine: str) -> bool {
+    engine == "codex" || engine == "claude-code" || engine == "gemini-cli" ||
+        engine == "antigravity" || engine == "grok" || engine == "vertex-gemini" || engine == "vertex-claude"
+}
+
+priv struct Account {
+    priv token: str
+    priv bound: bool = false
+    priv account: str = ""
+    priv project: str = ""
+}
+
+/// Never send an account label to a provider as a password. Lookups are
+/// scoped by *both* configured provider and engine. Only the access token
+/// and the minimal endpoint metadata survive the lookup.
+priv fn resolve_account(ch: Channel, engine: str, key: str, oauth: str, now_seconds: i64) -> Option<Account> {
+    if key.starts_with("oauth:") && (ch.byok || !oauth_engine(engine)) { return .None }
+    // A config-file reload can change a channel's engine without removing
+    // the corresponding OAuth record. Never reinterpret such an account
+    // label as a credential, including on an inherited sub-channel pool.
+    if !ch.byok && (!oauth_engine(engine) || ch.auth_mode == "api_key") && !key.is_empty() &&
+       oauth != "{}" && is_object(zoaholic.json.get(zoaholic.json.get(oauth, ch.pool), key)) { return .None }
+    if ch.byok || !oauth_engine(engine) {
+        return .Some(Account { token: key.clone(), project: ch.project.clone() })
+    }
+    if key.starts_with("static:") || (ch.auth_mode == "api_key" && !key.starts_with("oauth:")) {
+        let token = key.strip_prefix("static:") ?? key.clone()
+        if !valid_token(token, 32768) || token.starts_with("oauth:") { return .None }
+        return .Some(Account { token, project: ch.project.clone() })
+    }
+    let identity = key.strip_prefix("oauth:") ?? key.clone()
+    if identity.is_empty() || ch.name.is_empty() { return .None }
+    let by_provider = zoaholic.json.get(oauth, ch.name)
+    let record = zoaholic.json.get(by_provider, identity)
+    if !is_object(record) || zoaholic.json.text(record, "type") != engine { return .None }
+    let status = lower(zoaholic.json.text(record, "status"))
+    if !status.is_empty() && status != "active" { return .None }
+    let expiry = zoaholic.json.get(record, "expires_at")
+    if !absent(expiry) {
+        let seconds = std.json.decode<i64>(expiry) ?? return .None
+        if seconds <= now_seconds { return .None }
+    }
+    let token = zoaholic.json.text(record, "access_token").trim()
+    if !valid_token(token, 32768) || token == identity { return .None }
+    let account = zoaholic.json.text(record, "account_id").trim()
+    if account.is_empty() { account = zoaholic.json.text(record, "chatgpt_account_id").trim() }
+    if !safe_text(account) { return .None }
+    let project = if !ch.project.is_empty() { ch.project.clone() } else { zoaholic.json.text(record, "project_id").trim() }
+    .Some(Account { token, bound: true, account, project })
+}
+
+priv fn oauth_base(engine: str) -> str {
+    match engine {
+        "codex" => "https://chatgpt.com/backend-api/codex",
+        "claude-code" => "https://api.anthropic.com/v1",
+        "gemini-cli" => "https://cloudcode-pa.googleapis.com",
+        "antigravity" => "https://daily-cloudcode-pa.googleapis.com",
+        "grok" => "https://cli-chat-proxy.grok.com/v1",
+        "vertex-claude" => "https://aiplatform.googleapis.com/v1",
+        "vertex-gemini" => "https://aiplatform.googleapis.com/v1beta",
+        _ => "",
+    }
+}
+
+priv fn account_headers(engine: str, account: Account) -> str {
+    let headers = r#"{"Content-Type":"application/json"}"#
+    headers = zoaholic.json.set(headers, "Authorization", zoaholic.json.quote("Bearer ${account.token}"))
+    if engine == "codex" && !account.account.is_empty() {
+        headers = zoaholic.json.set(headers, "ChatGPT-Account-Id", zoaholic.json.quote(account.account))
+    }
+    if engine == "claude-code" {
+        headers = zoaholic.json.set(headers, "anthropic-version", r#""2023-06-01""#)
+        headers = zoaholic.json.set(headers, "anthropic-beta", r#""oauth-2025-04-20""#)
+    }
+    headers
+}
+
+/// Model discovery cannot send an account to a user-defined test URL.
+/// Providers without a supported models endpoint return no route.
+pub fn oauth_models(provider_json: str, oauth: str, now_seconds: i64, config: str = "{}") -> Option<Route> {
+    let local = local_keys(config)
+    if !safe_provider(local, provider_json) { return .None }
+    let name = zoaholic.json.text(provider_json, "provider").trim()
+    let ch = build_channel(provider_json, name, name)
+    if ch.byok || ch.secrets.is_empty() || !oauth_engine(ch.engine) { return .None }
+    let .Some(account) = resolve_account(ch, ch.engine, ch.secrets[0], oauth, now_seconds) else { return .None }
+    let url = match ch.engine {
+        "vertex-gemini" => "https://aiplatform.googleapis.com/v1beta1/publishers/google/models?pageSize=100",
+        "vertex-claude" => "https://aiplatform.googleapis.com/v1beta1/publishers/anthropic/models?pageSize=100",
+        "claude-code" | "grok" => "${oauth_base(ch.engine)}/models",
+        _ => return .None,
+    }
+    let route = Route {
+        url, headers: account_headers(ch.engine, account),
+        provider: name, engine: ch.engine, dialect: "models",
+    }
+    if !outbound_allowed(local, route) { return .None }
+    .Some(route)
+}
+
+/// Private stored accounts may only reach the matching provider origin.
+/// An explicit static key remains available for self-hosted endpoints.
+priv fn official_base(base: str, engine: str) -> bool {
+    let canonical = clean_base(base)
+    if canonical == oauth_base(engine) { return true }
+    if engine == "claude-code" && canonical == "https://api.anthropic.com" { return true }
+    if engine.starts_with("vertex-") {
+        return canonical == "https://aiplatform.googleapis.com" ||
+               canonical == "https://aiplatform.googleapis.com/v1" ||
+               canonical == "https://aiplatform.googleapis.com/v1beta"
+    }
+    false
+}

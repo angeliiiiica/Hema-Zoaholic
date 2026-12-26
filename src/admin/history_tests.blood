@@ -1,0 +1,154 @@
+namespace zoaholic.admin
+
+priv const LOG_FIXTURE: str = r#"[
+    {"id":3,"timestamp":1704070800,"endpoint":"/v1/messages","provider":"p:b","model":"two","api_key_id":"child","key_ancestor_ids":["root"],"api_key_group":"staff","status_code":502,"success":false,"retry_count":1,"retry_path":[{"provider":"prior","status_code":429,"success":false,"private":"hidden"}]},
+    {"id":2,"timestamp":1704067320,"endpoint":"/v1/chat/completions","provider":"p","model":"one","api_key_id":"child","key_ancestor_ids":["root"],"api_key_name":"leaf","status_code":200,"success":true,"prompt_tokens":60,"completion_tokens":40,"cached_tokens":20,"process_time":3.0,"first_response_time":1.0,"prompt_price":2.5,"completion_price":5.0,"request_headers":"hidden"},
+    {"id":1,"timestamp":1704067200,"endpoint":"/v1/chat/completions","provider":"other","model":"one","api_key_id":"root","status_code":200,"success":true,"prompt_tokens":20,"completion_tokens":10,"process_time":2.5,"first_response_time":0.5,"cost":0.00005}
+]"#
+
+priv const LOG_NOW: i64 = 1704071000
+
+test "dashboard calculates rates, latency, cost and unfiltered menus" {
+    let data = history(LOG_FIXTURE, CONTROL_FIXTURE, LOG_NOW)
+    assert data.valid
+    assert data.rows.len() == 3
+    let range = date_range("{}", LOG_NOW, 24) ?? Window { start: 0, end: 0, hours: 0, step: 1 }
+    let full = dashboard(data, "{}", range)
+    assert full.status == 200
+    assert zoaholic.json.valid(full.body)
+    assert !full.body.contains("fixture-root")
+    assert !full.body.contains("hidden")
+    let summary = zoaholic.json.get(full.body, "summary")
+    assert zoaholic.json.integer(summary, "requests", 0) == 3
+    assert zoaholic.json.integer(summary, "success", 0) == 2
+    assert zoaholic.json.integer(summary, "total_tokens", 0) == 130
+    assert zoaholic.json.number(summary, "speed", 0.0) == 12.5
+    assert zoaholic.json.number(summary, "avg_ttft", 0.0) == 0.75
+    assert zoaholic.json.number(summary, "p90_ttft", 0.0) == 0.5
+    assert zoaholic.json.number(summary, "cache_hit_rate", 0.0) == 0.25
+    assert zoaholic.json.number(summary, "cost", 0.0) == 0.0004
+    let series = zoaholic.json.items(zoaholic.json.get(full.body, "timeseries"))
+    assert series.len() == 97
+    let health = zoaholic.json.items(zoaholic.json.get(full.body, "health"))
+    assert health.len() == 4
+    let subset = dashboard(data, r#"{"provider":"p","tz_offset_minutes":"330"}"#, range)
+    let totals = zoaholic.json.get(subset.body, "summary")
+    assert zoaholic.json.integer(totals, "requests", 0) == 2
+    let options = zoaholic.json.get(subset.body, "options")
+    assert zoaholic.json.get(options, "providers").contains("other")
+    let empty = dashboard(data, r#"{"model":"missing"}"#, range)
+    assert zoaholic.json.get(zoaholic.json.get(empty.body, "summary"), "success_rate") == "null"
+}
+
+test "logs preserve time filtering and retry visibility without raw bodies" {
+    let data = history(LOG_FIXTURE, CONTROL_FIXTURE, LOG_NOW)
+    let page = list_logs("/v1/logs", r#"{"page_size":"1","provider":"priOR","success":"false"}"#, LOG_NOW, data)
+    assert page.status == 200
+    assert zoaholic.json.integer(page.body, "total", -1) == 1
+    assert page.body.contains("prior")
+    assert !page.body.contains("hidden")
+    let detail = list_logs("/v1/logs/2", "{}", LOG_NOW, data)
+    assert detail.status == 200
+    assert !detail.body.contains("hidden")
+    assert zoaholic.json.text(detail.body, "timestamp") == "2024-01-01T00:02:00Z"
+    let timed = list_logs("/v1/logs", r#"{"start_time":"2024-01-01T00:01:00.000Z","end_time":"1704067320"}"#, LOG_NOW, data)
+    assert zoaholic.json.integer(timed.body, "total", -1) == 1
+    assert list_logs("/v1/logs", r#"{"start_time":"invalid"}"#, LOG_NOW, data).status == 400
+    assert list_logs("/v1/logs", r#"{"page_size":"201"}"#, LOG_NOW, data).status == 422
+}
+
+test "log cleanup defaults to preview, guards invalid filters, and preserves unaffected rows" {
+    let data = history(LOG_FIXTURE, CONTROL_FIXTURE, LOG_NOW)
+    let preview = cleanup_logs(r#"{"action":"delete_rows","status_codes":[502]}"#, LOG_FIXTURE, LOG_NOW, data)
+    assert zoaholic.json.integer(preview.body, "matched_rows", -1) == 1
+    assert preview.logs.is_empty()
+    let removed = cleanup_logs(r#"{"action":"delete_rows","dry_run":false,"status_codes":[502]}"#, LOG_FIXTURE, LOG_NOW, data)
+    assert zoaholic.json.items(removed.logs).len() == 2
+    assert zoaholic.json.integer(removed.body, "affected_rows", -1) == 1
+    let cleared = cleanup_logs(r#"{"dry_run":false,"fields":["request_headers"],"success":true}"#, LOG_FIXTURE, LOG_NOW, data)
+    assert zoaholic.json.items(cleared.logs).len() == 3
+    assert !cleared.logs.contains("request_headers")
+    assert cleared.logs.contains("retry_path")
+    for body in [r#"{"dry_run":false,"fields":["id"]}"#, r#"{"status_codes":[88]}"#,
+                 r#"{"dry_run":false,"action":"delete_rows","provider":" "}"#,
+                 r#"{"dry_run":false,"action":"delete_rows","status_codes":[]}"#,
+                 r#"{"dry_run":false,"action":"delete_rows","model":null}"#,
+                 r#"{"dry_run":false,"action":"delete_rows","success":null}"#,
+                 r#"{"older_than_hours":1,"start_time":"123"}"#, r#"{"dry_run":false,"typo":true}"#] {
+        let result = cleanup_logs(body, LOG_FIXTURE, LOG_NOW, data)
+        assert result.status == 400
+        assert result.logs.is_empty()
+    }
+}
+
+test "native attempt history counts each key once and preserves reported token totals" {
+    let logs = r#"[{
+        "id":1,"timestamp":1704070800,"provider":"test","provider_key_index":2,"model":"alias","upstream_model":"upstream",
+        "status_code":200,"success":true,"is_stream":true,"retry_count":1,"retry_path":[
+          {"provider":"test","provider_key_index":0,"latency_ms":50,"status_code":429,"success":false,"error":"private"},
+          {"provider":"test","provider_key_index":2,"latency_ms":60,"status_code":200,"success":true}
+        ],"prompt_tokens":13,"completion_tokens":3,"total_tokens":18,"reasoning_tokens":2,"cost":0.0015
+    }]"#
+    let data = history(logs, CONTROL_FIXTURE, LOG_NOW)
+    let detail = list_logs("/v1/logs/1", "{}", LOG_NOW, data)
+    let path = zoaholic.json.items(zoaholic.json.text(detail.body, "retry_path"))
+    assert path.len() == 1
+    assert zoaholic.json.integer(path[0], "provider_key_index", -1) == 0
+    assert zoaholic.json.integer(path[0], "latency_ms", -1) == 50
+    assert !detail.body.contains("private")
+    assert zoaholic.json.integer(detail.body, "total_tokens", 0) == 18
+    assert zoaholic.json.integer(detail.body, "reasoning_tokens", 0) == 2
+    assert zoaholic.json.text(detail.body, "upstream_model") == "upstream"
+    assert zoaholic.json.flag(detail.body, "is_stream", false)
+    assert zoaholic.json.number(detail.body, "cost", 0.0) == 0.0015
+    let range = Window { start: 1704070000, end: LOG_NOW, step: 3600, hours: 1 }
+    let scores = ranking(r#"{"provider_name":"test"}"#, data, range)
+    let order = zoaholic.json.items(zoaholic.json.get(scores.body, "rankings"))
+    assert order.len() == 2
+    assert zoaholic.json.text(order[0], "api_key") == "test #3"
+    assert zoaholic.json.integer(order[0], "total_requests", 0) == 1
+    assert zoaholic.json.text(order[1], "api_key") == "test #1"
+    assert zoaholic.json.number(order[1], "success_rate", -1.0) == 0.0
+    assert zoaholic.json.integer(order[1], "total_tokens", -1) == 0
+    let failed = history(logs.replace("200", "502").replace("true", "false"), CONTROL_FIXTURE, LOG_NOW)
+    let rejection = list_logs("/v1/logs/1", "{}", LOG_NOW, failed)
+    assert zoaholic.json.integer(rejection.body, "retry_count", 0) == 2
+}
+
+test "API credentials cannot be used as analytics labels" {
+    let cfg = CONTROL_FIXTURE.replace(r#""id":"child""#, r#""id":"child","name":"fixture-leaf","group":"fixture-leaf""#)
+    let data = history(LOG_FIXTURE, cfg, LOG_NOW)
+    assert !list_logs("/v1/logs", "{}", LOG_NOW, data).body.contains("fixture-leaf")
+    let range = Window { start: 1704060000, end: LOG_NOW, step: 3600, hours: 3 }
+    assert !dashboard(data, "{}", range).body.contains("fixture-leaf")
+}
+
+test "log details infer status-based retry hints without recovering errors or exposing credentials" {
+    let config = r#"{"providers":[
+        {"provider":"east","api":"private","preferences":{"key_rules":[{"match":{"status":[401,403]},"duration":-1},{"match":"default","duration":60}]}},
+        {"provider":"personal","api":"*","preferences":{"key_rules":[{"match":"default","duration":20}]}},
+        {"provider":"ambiguous","api":"hidden","preferences":{"key_rules":[{"match":{"keyword":"private"},"duration":10},{"match":"default","duration":20}]}}
+    ]}"#
+    let logs = r#"[{"id":1,"timestamp":1704070800,"provider":"east","status_code":200,"success":true,"retry_path":[
+        {"provider":"east","provider_key_index":0,"status_code":401,"error":"private"},
+        {"provider":"personal","provider_key_index":0,"status_code":403},
+        {"provider":"east","provider_key_index":null,"status_code":403},
+        {"provider":"ambiguous","provider_key_index":0,"status_code":429},
+        {"provider":"east","status_code":429},
+        {"provider":"east","provider_key_index":0,"status_code":200}
+    ]}]"#
+    let req = Request { path: "/v1/logs/1", config, logs, now: LOG_NOW, ..blank_request() }
+    let detail = stats_route(req)
+    assert detail.status == 200
+    assert !detail.body.contains("private") && !detail.body.contains("hidden")
+    let hints = zoaholic.json.get(detail.body, "retry_rule_hints")
+    assert zoaholic.json.fields(hints).len() == 2
+    assert zoaholic.json.integer(zoaholic.json.get(hints, "0"), "duration", 0) == -1
+    assert zoaholic.json.integer(zoaholic.json.get(hints, "4"), "duration", 0) == 60
+    let path = zoaholic.json.items(zoaholic.json.text(detail.body, "retry_path"))
+    assert path.len() == 5
+    assert zoaholic.json.get(path[2], "provider_key_index") == "null"
+    assert zoaholic.json.get(path[4], "provider_key_index").is_empty()
+    let list = Request { path: "/v1/logs", ..req }
+    assert !stats_route(list).body.contains("retry_rule_hints")
+}

@@ -1,0 +1,47 @@
+namespace zoaholic.store
+
+test "age cleanup removes strictly older log entries and retains unknown dates and counters" {
+    provide { SQLite } {
+        let db = open(":memory:")?
+        defer db.close()
+        db.save(Changes {
+            logs: r#"[{"id":1,"timestamp":99},{"id":2,"timestamp":100},{"id":3},{"id":4,"timestamp":101}]"#,
+            routing: "[]"
+        })?
+        db.expire_before(100)?
+        db.expire_before(100)?
+        assert db.logs()? == r#"[{"id":4,"timestamp":101},{"id":3},{"id":2,"timestamp":100}]"#
+        assert db.load()?.routing == "[]"
+    }
+}
+
+test "SQLite transactions persist snapshots, trim history and roll back failed writes" {
+    provide { SQLite } {
+        let db = open(":memory:")?
+        defer db.close()
+        let config = r#"{"providers":[{"provider":"example's"}]}"#
+        db.save(Changes { config: config.clone(), identity: "{}", routing: "[]" })?
+        assert db.next_id()? == 1
+        assert db.load()?.config == config
+        assert db.logs()? == "[]"
+        for i in 1..=4 {
+            db.record("{\"id\":$i}", "[$i]", 2)?
+        }
+        assert db.next_id()? == 5
+        assert db.load()?.routing == "[4]"
+        assert db.logs()? == r#"[{"id":4},{"id":3}]"#
+        let changes = Changes { config: "{}", logs: r#"[{"id":1},{"id":1}]"# }
+        let bad = try db.save(changes)
+        assert bad.is_err()
+        assert db.load()?.config == config
+        assert db.logs()? == r#"[{"id":4},{"id":3}]"#
+        db.save(Changes { logs: "[]" })?
+        assert db.logs()? == "[]"
+        assert db.previous()?.is_empty()
+        db.save(Changes { config: "{}", oauth: "{\"mock\":{}}" })?
+        assert db.previous()? == config
+        assert db.load()?.oauth == "{\"mock\":{}}"
+        db.save(Changes { config: "{}" })?
+        assert db.previous()? == config
+    }
+}

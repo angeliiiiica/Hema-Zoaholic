@@ -1,0 +1,160 @@
+namespace zoaholic.ws
+
+// Matches the SSE decoder's event bound. Headers have a separate allowance.
+priv const MAX_PROVIDER_FRAME: u64 = 16 * 1024 * 1024
+priv const IO_CHUNK: u64 = 65536
+
+@derive(Copy)
+pub enum Poll {
+    Waiting
+    Events
+    Fallback
+    Failed { status: i32 }
+}
+
+priv fn create_body(payload: str) -> str {
+    let fields: Vec<zoaholic.json.Field> = [zoaholic.json.Field { key: "type", value: r#""response.create""# }]
+    for field in move zoaholic.json.fields(payload) {
+        if field.key == "type" || field.key == "stream" || field.key == "stream_options" || field.key == "background" { continue }
+        fields.push(field)
+    }
+    zoaholic.json.object(fields)
+}
+
+priv fn queue_request(mut s: ProviderStream) -> bool needs { zoaholic.security.Crypto } {
+    let mask: [u8; 4] = [0; 4]
+    if zoaholic.security.Crypto.random(mut mask) != 1 { return false }
+    let request = create_body(s.payload)
+    (try s.link.client.send_text(request, mask)).is_ok()
+}
+
+priv fn queue_replies(mut s: ProviderStream) -> bool needs { zoaholic.security.Crypto } {
+    while s.link.client.has_pending_reply() {
+        let mask: [u8; 4] = [0; 4]
+        if zoaholic.security.Crypto.random(mut mask) != 1 { return false }
+        if !s.link.client.encode_next_reply(mask) { return false }
+    }
+    true
+}
+
+priv fn interrupted(s: ProviderStream) -> Poll {
+    if s.acknowledged { .Failed(502) } else { .Fallback }
+}
+
+priv fn reject_upgrade(err: http.WsError) -> Poll {
+    if err is .BadUpgrade { status, .. } {
+        // Fall back on an unsupported upgrade, never on explicit credential
+        // rejection, throttling, redirects or a bad handshake signature.
+        if status == 200 || status == 400 || status == 404 || status == 405 || status == 426 || status == 501 {
+            return .Fallback
+        }
+        if status >= 400 && status < 600 { return .Failed(status.to_i32()) }
+    }
+    .Failed(502)
+}
+
+priv fn application_event(mut s: ProviderStream, raw: str, mut output: std.bytes.Bytes) -> bool {
+    if !s.sent || raw.is_empty() || !zoaholic.json.valid(raw) { return false }
+    let kind = zoaholic.json.text(raw, "type")
+    if kind.is_empty() { return false }
+    if kind != "error" && kind != "response.failed" {
+        s.acknowledged = true
+        s.payload = ""
+    }
+    if kind == "response.completed" || kind == "response.incomplete" { s.terminal = true }
+    // Compact formatted JSON to one SSE data line, so embedded line breaks
+    // cannot turn into forged downstream event boundaries.
+    let data = if raw.contains("\n") || raw.contains("\r") {
+        let parsed = std.json.Value.parse(raw) ?? return false
+        parsed.encode()
+    } else { raw.clone() }
+    output.push_str("data: ")
+    output.push_str(data)
+    output.push_str("\n\n")
+    true
+}
+
+priv fn receive_events(mut s: ProviderStream, count: u64, mut output: std.bytes.Bytes) -> Poll
+    needs { zoaholic.security.Crypto } {
+    let events: Vec<http.WsEvent> = []
+    let result = try s.link.client.receive(s.scratch.view_of()[0..count], mut events)
+    let ended = false
+    for event in move events {
+        if s.terminal { s.cacheable = false; continue }
+        match event {
+            .Opened { .. } => (),
+            .Ping(_) | .Pong(_) => (),
+            .Closed(_) => ended = true,
+            .Message(message) => {
+                let raw = match move message {
+                    .Text(data) => data,
+                    .Binary(bytes) => std.text.from_utf8(bytes) ?? "",
+                }
+                if !application_event(mut s, raw, mut output) { s.failed = true; break }
+                // The protocol parser can buffer a partial frame without
+                // emitting an event. Reuse only if this read ends exactly on
+                // the terminal payload. Split terminals are still delivered.
+                if s.terminal && s.cacheable {
+                    s.cacheable = raw.len() <= count && std.bytes.eq(s.scratch.view_of()[count - raw.len()..count], raw)
+                }
+            },
+        }
+    }
+    if result is .Err(err) {
+        s.failed = true
+        if output.is_empty() { return reject_upgrade(err) }
+    }
+    if !queue_replies(mut s) { s.failed = true }
+    if ended { s.failed = true }
+    // Deliver valid data decoded before a coalesced close or malformed
+    // frame. The next poll then fails without replaying accepted work.
+    if !output.is_empty() { return .Events }
+    if ended { return interrupted(s) }
+    if s.failed { return .Failed(502) }
+    .Waiting
+}
+
+/// Drive one bounded nonblocking I/O turn. libcurl negotiates TCP, proxy and
+/// verified TLS, then Blood handles the upgrade, framing and response events.
+pub fn ProviderStream.poll(mut s: ProviderStream, now: i64, mut output: std.bytes.Bytes) -> Poll
+    needs { zoaholic.net.IO, zoaholic.security.Crypto } {
+    if s.failed { return .Failed(502) }
+    if now >= s.deadline || (!s.sent && now >= s.opening_deadline) { return .Failed(504) }
+    let handle = s.link.handle
+    let result = zoaholic.net.IO.result(handle)
+    if result < 0 { return .Waiting }
+    if result == 28 { return .Failed(504) }
+    if result != 0 { return .Failed(502) }
+    if s.scratch.is_empty() { s.scratch = Vec.filled<u8>(IO_CHUNK, 0) }
+    for _ in 0..4 {
+        let open = s.link.client.phase() == .Open
+        if open && !s.sent && !s.link.client.has_tx() {
+            if !queue_request(mut s) { return .Failed(502) }
+            s.sent = true
+        }
+        if s.link.client.has_tx() {
+            let n = zoaholic.net.IO.tunnel_send(handle, s.link.client.tx_view())
+            if n < 0 { return interrupted(s) }
+            if n == 0 { return .Waiting }
+            s.link.client.consume_tx(n.to_u64())
+            if s.link.client.has_tx() || (open && !s.sent) { continue }
+        }
+        let n = zoaholic.net.IO.tunnel_recv(handle, mut s.scratch)
+        if n < 0 { return interrupted(s) }
+        if n == 0 { return .Waiting }
+        s.received += n.to_u64()
+        if s.received > s.limit + 65536 { return .Failed(502) }
+        let action = receive_events(mut s, n.to_u64(), mut output)
+        if !(action is .Waiting) { return action }
+    }
+    .Waiting
+}
+
+/// Reuse the original authorized URL, headers, body and remaining time
+/// budget. The reservation is still the same upstream routing attempt.
+pub fn ProviderStream.retry_http(s: ProviderStream, now: i64) -> u64 needs { zoaholic.net.IO } {
+    if s.acknowledged || now >= s.deadline || s.payload.is_empty() { return 0 }
+    let req = s.upstream.clone()
+    req.timeout = s.deadline - now
+    req.start(s.payload)
+}

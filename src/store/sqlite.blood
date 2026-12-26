@@ -1,0 +1,270 @@
+namespace zoaholic.store
+
+pub extern service SQLite {
+    priv fn cloud(url: [u8], authorization: [u8], seconds: i64) -> u64 = "zh_d1_open"
+    priv fn release(handle: u64) = "zh_d1_close"
+    priv fn post(handle: u64, data: [u8]) -> i64 = "zh_d1_post"
+    priv fn response(handle: u64, mut out: [u8]) -> i32 = "zh_d1_copy"
+    priv fn connect(kind: i32, url: [u8]) -> u64 = "zh_sql_open"
+    priv fn disconnect(handle: u64) = "zh_sql_close"
+    priv fn execute(handle: u64, sql: [u8], a: [u8], b: [u8]) -> i64 = "zh_sql_step"
+    priv fn take(handle: u64, mut out: [u8]) -> i32 = "zh_sql_copy"
+    priv fn open(path: [u8], readonly: i32) -> u64 = "zh_db_open"
+    priv fn close(handle: u64) = "zh_db_close"
+    priv fn step(handle: u64, sql: [u8], a: [u8], b: [u8], c: [u8]) -> i64 = "zh_db_step"
+    priv fn copy(handle: u64, mut out: [u8]) -> i32 = "zh_db_copy"
+}
+
+@derive(Copy, Eq)
+priv enum Driver { Local, PostgreSQL, MySQL, Cloud }
+
+pub linear struct Database {
+    priv handle: u64
+    priv driver: Driver = .Local
+    priv revision: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(-1)
+}
+@derive(Copy)
+pub struct Failure {}
+
+priv fn query(db: Database, sql: str, a: str = "", b: str = "") -> str from {} needs { SQLite } fails { Failure } {
+    if db.driver == .Cloud { fail Failure {} }
+    let local = db.driver == .Local
+    let size = if local { SQLite.step(db.handle, sql, a, b, "") }
+               else { SQLite.execute(db.handle, sql, a, b) }
+    if size < 0 { fail Failure {} }
+    if size == 0 { return "" }
+    let result = Vec.filled<u8>(size.to_u64(), 0)
+    let copied = if local { SQLite.copy(db.handle, mut result) } else { SQLite.take(db.handle, mut result) }
+    if copied == 0 { fail Failure {} }
+    std.text.from_utf8(result) catch { std.Malformed {} => fail Failure {} }
+}
+
+pub fn Database.close(move db: Database) needs { SQLite } {
+    match db {
+        Database { handle, driver, revision: _ } => {
+            if driver == .Local { SQLite.close(handle) }
+            else if driver == .Cloud { SQLite.release(handle) }
+            else { SQLite.disconnect(handle) }
+        },
+    }
+}
+
+pub fn open(path: str) -> Database needs { SQLite } fails { Failure } {
+    let handle = SQLite.open(path, 0)
+    if handle == 0 { fail Failure {} }
+    let db = Database { handle: handle }
+    errdefer db.close()
+    let _ = query(db, "PRAGMA journal_mode=WAL")?
+    let _ = query(db, "PRAGMA synchronous=FULL")?
+    let _ = query(db, "CREATE TABLE IF NOT EXISTS zh_state (name TEXT PRIMARY KEY, value TEXT NOT NULL)")?
+    let _ = query(db, "CREATE TABLE IF NOT EXISTS zh_requests (id INTEGER PRIMARY KEY, value TEXT NOT NULL)")?
+    move db
+}
+
+pub struct Snapshot {
+    pub identity: str = ""
+    pub config: str = ""
+    pub routing: str = ""
+    pub oauth: str = ""
+}
+
+priv fn exists_table(db: Database, name: str) -> bool needs { SQLite } fails { Failure } {
+    query(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", name)? == "1"
+}
+
+/// Read only public configuration schema and the original password hash. No
+/// requests, prompts or headers from the old database are copied.
+pub fn import_legacy(path: str) -> Snapshot needs { SQLite } fails { Failure } {
+    let handle = SQLite.open(path, 1)
+    if handle == 0 { fail Failure {} }
+    let db = Database { handle: handle }
+    defer db.close()
+    let snap = Snapshot {}
+    let _ = query(db, "BEGIN")?
+    if exists_table(db, "admin_user")? {
+        let user = query(db, "SELECT username FROM admin_user WHERE id=1")?
+        let hash = query(db, "SELECT password_hash FROM admin_user WHERE id=1")?
+        let secret = query(db, "SELECT jwt_secret FROM admin_user WHERE id=1")?
+        if !user.is_empty() && !hash.is_empty() {
+            snap.identity = "{\"username\":${zoaholic.json.quote(user)},\"password_hash\":${zoaholic.json.quote(hash)},\"jwt_secret\":${zoaholic.json.quote(secret)}}"
+        } else if !user.is_empty() || !hash.is_empty() { fail Failure {} }
+    }
+    if exists_table(db, "app_config")? {
+        let raw = query(db, "SELECT coalesce(nullif(config_json,''), config_yaml) FROM app_config WHERE id=1")?
+        if !raw.is_empty() {
+            snap.config = parse_config(raw)
+            if snap.config.is_empty() { fail Failure {} }
+        }
+    }
+    if snap.identity.is_empty() && snap.config.is_empty() { fail Failure {} }
+    snap
+}
+
+pub fn Database.load(db: Database) -> Snapshot needs { SQLite } fails { Failure } {
+    if db.driver == .Cloud { return load_cloud(db)? }
+    Snapshot {
+        identity: query(db, "SELECT value FROM zh_state WHERE name='identity'")?,
+        config: query(db, "SELECT value FROM zh_state WHERE name='config'")?,
+        oauth: query(db, "SELECT value FROM zh_state WHERE name='oauth'")?,
+        routing: query(db, "SELECT value FROM zh_state WHERE name='routing'")?
+    }
+}
+
+pub fn Database.logs(db: Database) -> str needs { SQLite } fails { Failure } {
+    let sql = match db.driver {
+        .Cloud => {
+            let rows = cloud_select(db, "SELECT value FROM zh_requests ORDER BY id DESC")?
+            let data = zoaholic.json.array(rows)
+            if !zoaholic.json.valid(data) { fail Failure {} }
+            return data
+        },
+        .Local => "SELECT '[' || coalesce(group_concat(value), '') || ']' FROM (SELECT value FROM zh_requests ORDER BY id DESC)",
+        .PostgreSQL => "SELECT '[' || coalesce(string_agg(value, ',' ORDER BY id DESC), '') || ']' FROM zh_requests",
+        .MySQL => "SELECT CONCAT('[',coalesce(GROUP_CONCAT(value ORDER BY id DESC SEPARATOR ','),''),']') FROM zh_requests",
+    }
+    let data = query(db, sql)?
+    if !zoaholic.json.valid(data) { fail Failure {} }
+    data
+}
+
+pub fn Database.previous(db: Database) -> str needs { SQLite } fails { Failure } {
+    let sql = "SELECT value FROM zh_state WHERE name='previous'"
+    if db.driver == .Cloud { return cloud_select(db, sql)?.get(0) ?? "" }
+    query(db, sql)?
+}
+
+pub fn Database.next_id(db: Database) -> i64 needs { SQLite } fails { Failure } {
+    let val = if db.driver == .Cloud {
+        cloud_select(db, "SELECT CAST(coalesce(max(id),0) AS TEXT) AS value FROM zh_requests")?.get(0) ?? ""
+    } else { query(db, "SELECT coalesce(max(id),0) FROM zh_requests")? }
+    let n = std.num.parse_i64(val) ?? -1
+    if n < 0 || n >= std.i64.MAX - 1 { fail Failure {} }
+    n + 1
+}
+
+priv fn insert_log(db: Database, row: str) needs { SQLite } fails { Failure } {
+    let id = zoaholic.json.integer(row, "id", -1)
+    if id < 1 || row.len() > 131072 { fail Failure {} }
+    let _ = query(db, "INSERT INTO zh_requests(id, value) VALUES (?, ?)", "$id", row)?
+}
+
+priv fn rollback(db: Database) needs { SQLite } {
+    let _ = query(db, "ROLLBACK") ?? ""
+}
+
+pub struct Changes {
+    pub config: str = ""
+    pub identity: str = ""
+    pub routing: str = ""
+    pub logs: str = ""
+    pub oauth: str = ""
+}
+
+/// Publish identity, provider changes, quota state and any log cleanup as one
+/// transaction. Empty arguments leave the respective values untouched.
+pub fn Database.save(db: Database, change: Changes) needs { SQLite } fails { Failure } {
+    if db.driver == .Cloud { return save_cloud(db, change)? }
+    begin(db)?
+    errdefer rollback(db)
+    if !change.config.is_empty() {
+        let old = query(db, "SELECT value FROM zh_state WHERE name='config'")?
+        if !old.is_empty() && old != change.config { put(db, "previous", old)? }
+        put(db, "config", change.config)?
+    }
+    if !change.identity.is_empty() {
+        put(db, "identity", change.identity)?
+    }
+    if !change.routing.is_empty() {
+        put(db, "routing", change.routing)?
+    }
+    if !change.oauth.is_empty() {
+        put(db, "oauth", change.oauth)?
+    }
+    if !change.logs.is_empty() {
+        if !change.logs.starts_with("[") || !zoaholic.json.valid(change.logs) { fail Failure {} }
+        let _ = query(db, "DELETE FROM zh_requests")?
+        for row in zoaholic.json.items(change.logs) { insert_log(db, row)? }
+    }
+    let _ = query(db, "COMMIT")?
+}
+
+pub fn Database.record(db: Database, row: str, routing: str, retain: u64) needs { SQLite } fails { Failure } {
+    if db.driver == .Cloud { return record_cloud(db, row, routing, retain)? }
+    begin(db)?
+    errdefer rollback(db)
+    if retain > 0 {
+        insert_log(db, row)?
+        let sql = if db.driver == .MySQL {
+            "DELETE FROM zh_requests WHERE id <= (SELECT id FROM (SELECT id FROM zh_requests ORDER BY id DESC LIMIT 1 OFFSET ?) AS cutoff)"
+        } else {
+            "DELETE FROM zh_requests WHERE id <= (SELECT id FROM zh_requests ORDER BY id DESC LIMIT 1 OFFSET ?)"
+        }
+        let _ = query(db, sql, "$retain")?
+    }
+    if !routing.is_empty() {
+        put(db, "routing", routing)?
+    }
+    let _ = query(db, "COMMIT")?
+}
+
+/// The journal contains integer Unix seconds. Retain missing timestamps and
+/// the boundary row. A single statement avoids re-encoding unexpired logs.
+pub fn Database.expire_before(db: Database, cutoff: i64) needs { SQLite } fails { Failure } {
+    if cutoff <= 1 { return }
+    let sql = match db.driver {
+        .Local | .Cloud => r#"DELETE FROM zh_requests WHERE json_extract(value,'$.timestamp') BETWEEN 1 AND CAST(? AS INTEGER)"#,
+        .PostgreSQL => "DELETE FROM zh_requests WHERE CAST(value::jsonb->>'timestamp' AS BIGINT) BETWEEN 1 AND CAST(? AS BIGINT)",
+        .MySQL => r#"DELETE FROM zh_requests WHERE CAST(JSON_UNQUOTE(JSON_EXTRACT(value,'$.timestamp')) AS SIGNED) BETWEEN 1 AND CAST(? AS SIGNED)"#,
+    }
+    let last = cutoff - 1
+    if db.driver == .Cloud {
+        let batch = cloud_changes(db)
+        batch.push(Statement { sql, params: ["$last"] })
+        cloud_commit(db, move batch)?
+    } else {
+        let _ = query(db, sql, "$last")?
+    }
+}
+
+priv fn begin(db: Database) needs { SQLite } fails { Failure } {
+    let sql = match db.driver {
+        .Local => "BEGIN IMMEDIATE", .PostgreSQL => "BEGIN", .MySQL => "START TRANSACTION", .Cloud => fail Failure {},
+    }
+    let _ = query(db, sql)?
+}
+
+priv fn put(db: Database, key: str, value: str) needs { SQLite } fails { Failure } {
+    let sql = if db.driver == .PostgreSQL {
+        "INSERT INTO zh_state(name,value) VALUES (?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value"
+    } else { "REPLACE INTO zh_state(name,value) VALUES (?,?)" }
+    let _ = query(db, sql, key, value)?
+}
+
+/// Cloud deployments use dedicated tables and a session-scoped writer lock.
+/// A bad URL, missing driver or failed lock must never reopen a fresh local
+/// setup wizard. No connection string is written to a log.
+pub fn connect(url: str) -> Database needs { SQLite } fails { Failure } {
+    let split = url.split_once("://") catch { std.NotFound {} => fail Failure {} }
+    let engine = std.text.ascii_lower_str(split.before.split("+")[0])
+    let driver: Driver = match engine {
+        "postgres" | "postgresql" => .PostgreSQL,
+        "mysql" | "mariadb" => .MySQL,
+        _ => fail Failure {},
+    }
+    let wire = if driver == .PostgreSQL { "postgresql" } else { "mysql" }
+    let handle = SQLite.connect(if driver == .PostgreSQL { 1 } else { 2 }, "$wire://${split.after}")
+    if handle == 0 { fail Failure {} }
+    let db = Database { handle, driver }
+    errdefer db.close()
+    if driver == .PostgreSQL {
+        if query(db, "SELECT pg_try_advisory_lock(18492018,783173)")? != "t" { fail Failure {} }
+        let _ = query(db, "CREATE TABLE IF NOT EXISTS zh_state (name VARCHAR(64) PRIMARY KEY, value TEXT NOT NULL)")?
+        let _ = query(db, "CREATE TABLE IF NOT EXISTS zh_requests (id BIGINT PRIMARY KEY, value TEXT NOT NULL)")?
+    } else {
+        if query(db, "SELECT GET_LOCK(CONCAT('zoaholic-',LEFT(DATABASE(),48)),0)")? != "1" { fail Failure {} }
+        let _ = query(db, "SET SESSION group_concat_max_len=67108864")?
+        let _ = query(db, "CREATE TABLE IF NOT EXISTS zh_state (name VARCHAR(64) PRIMARY KEY, value LONGTEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4")?
+        let _ = query(db, "CREATE TABLE IF NOT EXISTS zh_requests (id BIGINT PRIMARY KEY, value LONGTEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4")?
+    }
+    move db
+}

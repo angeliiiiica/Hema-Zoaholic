@@ -1,0 +1,103 @@
+namespace zoaholic
+
+/// Retain binary parts verbatim. Rebuild only the unique textual model
+/// field once the caller has been authorized for its public name.
+priv struct Upload {
+    content_type: str = ""
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    start: u64 = 0
+    end: u64 = 0
+    model: str = ""
+}
+
+priv fn unquoted(value: str) -> str {
+    if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+        return value[1..value.len() - 1].clone()
+    }
+    value.clone()
+}
+
+priv fn split_upload(content_type: str, input: [u8]) -> Option<Upload> {
+    let boundary = ""
+    for part in content_type.split(";") {
+        let item = part.split_once("=") ?? continue
+        if std.text.ascii_lower_str(item.before.trim()) == "boundary" {
+            if !boundary.is_empty() { return .None }
+            boundary = unquoted(item.after.trim())
+        }
+    }
+    if boundary.is_empty() || boundary.len() > 70 || !zoaholic.net.safe_line(boundary) { return .None }
+    let marker = "--$boundary"
+    let delim = "\r\n$marker"
+    let n = input.len()
+    let pos: u64 = 0
+    let result = Upload { content_type: content_type.clone() }
+    for _ in 0..128 {
+        if pos + marker.len() + 2 > n || !std.bytes.eq(input[pos..pos + marker.len()], marker) { return .None }
+        pos += marker.len()
+        if std.bytes.eq(input[pos..pos + 2], "--") {
+            if result.model.is_empty() { return .None }
+            result.data.push_bytes(input)
+            return .Some(result)
+        }
+        if !std.bytes.eq(input[pos..pos + 2], "\r\n") { return .None }
+        pos += 2
+        let end_head = std.bytes.find(input, pos, n, "\r\n\r\n")
+        if end_head == n || end_head - pos > 8192 { return .None }
+        let headers = std.text.from_utf8_slice(input[pos..end_head]) ?? return .None
+        pos = end_head + 4
+        let end = std.bytes.find(input, pos, n, delim)
+        if end == n { return .None }
+        let field = ""
+        for line in headers.lines() {
+            let p = line.split_once(":") ?? return .None
+            if std.text.ascii_lower_str(p.before.trim()) != "content-disposition" { continue }
+            for part in p.after.split(";") {
+                let kv = part.split_once("=") ?? continue
+                if std.text.ascii_lower_str(kv.before.trim()) == "name" {
+                    if !field.is_empty() { return .None }
+                    field = unquoted(kv.after.trim())
+                }
+            }
+        }
+        if field.is_empty() { return .None }
+        if field == "model" {
+            if !result.model.is_empty() || end <= pos || end - pos > 1024 { return .None }
+            let value = std.text.from_utf8_slice(input[pos..end]) ?? return .None
+            if value.trim().is_empty() || !zoaholic.net.safe_line(value) { return .None }
+            result.model = value.trim()
+            result.start = pos
+            result.end = end
+        }
+        pos = end + 2
+    }
+    .None
+}
+
+priv fn rewrite_upload(u: Upload, name: str) -> std.bytes.Bytes {
+    let result = std.bytes.Bytes.new()
+    result.push_bytes(u.data.view_range(0, u.start))
+    result.push_str(name)
+    result.push_bytes(u.data.view_range(u.end, u.data.len()))
+    result
+}
+
+test "multipart substitution leaves binary input unchanged and refuses multiple models" {
+    let head = "--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sound.bin\"\r\n\r\n"
+    let model = "\r\n--test\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\npublic"
+    let end = "\r\n--test--\r\n"
+    let file = std.bytes.Bytes.new()
+    file.push_str(head)
+    file.push_byte(255)
+    file.push_str(model)
+    file.push_str(end)
+    let upload = split_upload("multipart/form-data; boundary=\"test\"", file.view_of())
+    assert upload.is_some()
+    if upload is .Some(u) {
+        assert u.model == "public"
+        let bytes = rewrite_upload(u, "upstream")
+        assert bytes.len() == file.len() + 2
+        assert bytes.view_of()[head.len()] == 255
+    }
+    assert split_upload("multipart/form-data; boundary=test", "$head$model$model$end").is_none()
+}

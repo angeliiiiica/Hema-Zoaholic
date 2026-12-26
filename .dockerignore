@@ -36,3 +36,14 @@ frontend/dist/
 *.md
 *.toml
 !pyproject.toml
+
+.git/
+.blood/
+target/
+**/node_modules/
+**/.env
+**/.env.*
+*.db.lock
+api.yml
+api.json
+api.*.json

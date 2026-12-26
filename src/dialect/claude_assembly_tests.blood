@@ -1,0 +1,15 @@
+namespace zoaholic.dialect
+
+test "forced Claude assembly preserves signed blocks, citations, order and provider usage" {
+    let input = r#"{"model":"hidden","type":"message","role":"assistant","content":[{"type":"thinking","thinking":"plan","signature":"sig"},{"type":"redacted_thinking","data":"opaque"},{"type":"tool_use","name":"lookup","id":"call","input":{"query":"x"}},{"type":"text","text":"after","citations":[{"type":"test","index":2}]}],"stop_reason":"tool_use","usage":{"input_tokens":2,"output_tokens":3,"cache_creation":{"extra":1}}}"#
+    let wire = stream_json(input, "claude", "claude", "shown") ?? ""
+    let body = parse_json(aggregate(wire, "claude", "claude", "shown") ?? "")
+    let content = node(body).get("content")
+    assert content.count() == 4
+    assert content.at(0).text("signature") == "sig"
+    assert content.at(1).text("data") == "opaque"
+    assert content.at(2).get("input").text("query") == "x"
+    assert content.at(3).get("citations").at(0).get("index").integer() == 2
+    assert node(body).get("usage").get("cache_creation").get("extra").integer() == 1
+    assert node(body).text("model") == "shown"
+}

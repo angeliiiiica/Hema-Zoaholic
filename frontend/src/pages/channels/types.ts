@@ -44,6 +44,7 @@ export interface ProviderFormData {
   provider: string;
   remark: string;
   engine: string;
+  auth_mode?: string;
   base_url: string;
   // 修改原因：OAuth 渠道的 API 地址和 token endpoint 需要分开保存，不能继续复用 base_url。
   // 修改方式：在主渠道表单数据中加入 token_url，保存时随 provider payload 一起提交。
@@ -77,6 +78,7 @@ export interface ChannelOption {
   // 修改方式：在 ChannelOption 中加入可选 is_oauth 字段，兼容旧后端未返回该字段的情况。
   // 目的：余额按钮和配置面板不再只依赖硬编码 OAuth 引擎集合。
   is_oauth?: boolean;
+  has_models_adapter?: boolean;
   // 修改原因：后端会把需要 provider 插件开关的 slot 输出为 {script, requires_plugin}，不再只返回脚本字符串。
   // 修改方式：把 ui_slots 值类型扩展为 UiSlotValue，导入弹窗仍只把纯字符串 import_placeholder 当文本使用。
   // 目的：让前端既兼容旧无条件 slot，又能按当前 provider.enabled_plugins 判断插件门控 slot。

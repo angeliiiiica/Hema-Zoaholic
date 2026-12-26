@@ -1,0 +1,273 @@
+namespace zoaholic.routing
+
+/// Admission is fail-closed at capacity. Silently evicting a live counter
+/// would give the evicted subject a second allowance.
+priv const MAX_SUBJECTS: u64 = 100_000
+priv const MAX_WINDOW_EVENTS: u64 = 200_000
+
+priv fn scalar_list(text: str) -> Vec<std.text.Char> {
+    let values: Vec<std.text.Char> = []
+    for c in text.chars() { values.push(c) }
+    values
+}
+
+priv fn class_end(pattern: Vec<std.text.Char>, pos: u64, c: std.text.Char) -> u64 {
+    let i = pos + 1
+    let negative = i < pattern.len() && pattern[i] == '!'
+    if negative { i += 1 }
+    let start = i
+    let hit = false
+    while i < pattern.len() {
+        if pattern[i] == ']' && i > start {
+            if hit != negative { return i + 1 }
+            return pos
+        }
+        if i + 2 < pattern.len() && pattern[i + 1] == '-' && pattern[i + 2] != ']' {
+            if pattern[i] <= c && c <= pattern[i + 2] { hit = true }
+            i += 3
+        } else {
+            if pattern[i] == c { hit = true }
+            i += 1
+        }
+    }
+    if c == '[' { pos + 1 } else { pos }
+}
+
+/// Wildcard filters on dimensional quotas use store-independent matching.
+/// Backtracking revisits only the latest star, without recursive branching.
+priv fn glob(pattern: str, value: str) -> bool {
+    if pattern.is_empty() || pattern == "*" || pattern == "all" { return true }
+    if !pattern.contains("*") && !pattern.contains("?") && !pattern.contains("[") { return pattern == value }
+    let p = scalar_list(pattern)
+    let v = scalar_list(value)
+    let a: u64 = 0
+    let b: u64 = 0
+    let star = p.len()
+    let restart: u64 = 0
+    while b < v.len() {
+        if a < p.len() && p[a] == '*' {
+            star = a
+            restart = b
+            a += 1
+            continue
+        }
+        let next = a
+        if a < p.len() {
+            if p[a] == '[' { next = class_end(p, a, v[b]) }
+            else if p[a] == '?' || p[a] == v[b] { next = a + 1 }
+        }
+        if next != a {
+            a = next
+            b += 1
+        } else if star < p.len() {
+            restart += 1
+            b = restart
+            a = star + 1
+        } else { return false }
+    }
+    while a < p.len() && p[a] == '*' { a += 1 }
+    a == p.len()
+}
+
+priv fn applies(rule: Limit, model: str, ip: str) -> bool {
+    if rule.substring {
+        if !rule.model_pattern.is_empty() && !model.contains(rule.model_pattern) { return false }
+    } else if !glob(rule.model_pattern, model) { return false }
+    if rule.ip_pattern.contains("/") { return zoaholic.security.in_network(ip, rule.ip_pattern) }
+    glob(rule.ip_pattern, ip)
+}
+
+priv fn bucket_id(rule: Limit, model: str, ip: str) -> str {
+    let subject = if rule.per_model { model.clone() } else { "" }
+    let address = if rule.per_ip { ip.clone() } else { "" }
+    let parts: Vec<str> = [rule.owner.clone(), rule.status.clone(), rule.metric.clone(),
+                           "${rule.period}", "${rule.fixed}", subject, address]
+    fingerprint(std.json.encode(parts))
+}
+
+priv fn advance(mut bucket: Bucket, now_ms: i64) {
+    if bucket.period == 0 { return }
+    if bucket.fixed {
+        if now_ms - bucket.start >= bucket.period {
+            bucket.start = now_ms
+            bucket.total = 0.0
+            bucket.distinct = Map.new()
+        }
+        return
+    }
+    while bucket.head < bucket.history.len() &&
+        now_ms - bucket.history[bucket.head].time >= bucket.period {
+        bucket.total -= bucket.history[bucket.head].amount
+        bucket.head += 1
+    }
+    if bucket.head == bucket.history.len() {
+        bucket.history.clear()
+        bucket.head = 0
+        bucket.total = 0.0
+    } else if bucket.head >= 256 && bucket.head >= bucket.history.len() / 2 {
+        bucket.history = bucket.history.slice(bucket.head, bucket.history.len())
+        bucket.head = 0
+    }
+    if bucket.distinct.len() > 0 {
+        let old: Vec<str> = []
+        for who in bucket.distinct.keys_view() {
+            if now_ms - (bucket.distinct.lookup(who) ?? 0) >= bucket.period { old.push(who.clone()) }
+        }
+        for who in old { let _ = bucket.distinct.remove(who) }
+    }
+}
+
+priv fn active_value(bucket: Bucket, distinct: bool, now_ms: i64) -> f64 {
+    if bucket.fixed && expired(bucket, now_ms) { return 0.0 }
+    if distinct {
+        if bucket.period == 0 || bucket.fixed { return bucket.distinct.len().to_f64() }
+        let n: f64 = 0.0
+        for who in bucket.distinct.keys_view() {
+            if now_ms - (bucket.distinct.lookup(who) ?? 0) < bucket.period { n += 1.0 }
+        }
+        return n
+    }
+    let value = bucket.total
+    if bucket.period > 0 && !bucket.fixed {
+        let i = bucket.head
+        while i < bucket.history.len() && now_ms - bucket.history[i].time >= bucket.period {
+            value -= bucket.history[i].amount
+            i += 1
+        }
+        if i == bucket.history.len() { return 0.0 }
+    }
+    if value > 0.0 { value } else { 0.0 }
+}
+
+priv fn record(mut state: State, id: str, rule: Limit, ip: str, amount: f64, now_ms: i64) {
+    // An in-flight completion may arrive after its caller or provider key
+    // was removed. Do not resurrect a discarded counter on settlement.
+    if !owns(state, rule.owner) { return }
+    let bucket = state.buckets.remove(id) ?? Bucket {
+        owner: rule.owner.clone(), status: rule.status.clone(), period: rule.period, fixed: rule.fixed, start: now_ms,
+    }
+    advance(mut bucket, now_ms)
+    if rule.metric == "ip" {
+        bucket.distinct.insert(fingerprint(ip), now_ms)
+    } else {
+        bucket.total += amount
+        if !bucket.fixed && bucket.period > 0 {
+            let end = bucket.history.len()
+            if end > 0 && bucket.history[end - 1].time == now_ms {
+                bucket.history[end - 1].amount += amount
+            } else { bucket.history.push(Event { time: now_ms, amount }) }
+        }
+    }
+    state.buckets.insert(id.clone(), bucket)
+}
+
+priv fn passes(state: State, id: str, rule: Limit, ip: str, now_ms: i64) -> bool {
+    let .Some(bucket) = state.buckets.get_view(id) else {
+        return rule.amount > 0.0 && state.buckets.len() < MAX_SUBJECTS
+    }
+    if rule.metric == "ip" {
+        if bucket.distinct.lookup(fingerprint(ip)) is .Some(seen) {
+            if bucket.period == 0 || (bucket.fixed && now_ms - bucket.start < bucket.period) ||
+                (!bucket.fixed && now_ms - seen < bucket.period) { return true }
+        }
+        let count = active_value(bucket, true, now_ms)
+        return count < rule.amount && count < MAX_SUBJECTS.to_f64()
+    }
+    if bucket.history.len() - bucket.head >= MAX_WINDOW_EVENTS &&
+        now_ms - bucket.history[bucket.head].time < bucket.period { return false }
+    active_value(bucket, false, now_ms) < rule.amount
+}
+
+/// No debits while checking. All ancestors, global policy, per-IP and
+/// dimensional scopes pass before any request counter can move.
+priv fn admit(mut state: State, limits: Vec<Limit>, model: str, ip: str, estimate: i64, now_ms: i64) -> bool {
+    collect(mut state, now_ms)
+    if limits.is_empty() { return true }
+    let ids: Set<str> = Set.new()
+    let pending: Vec<u64> = []
+    let new_count: u64 = 0
+    for i in 0..limits.len() {
+        let rule = limits[i]
+        if !applies(rule, model, ip) { continue }
+        if !owns(state, rule.owner) { return false }
+        if rule.metric == "tpr" {
+            if estimate.to_f64() > rule.amount { return false }
+            continue
+        }
+        let id = bucket_id(rule, model, ip)
+        if !passes(state, id, rule, ip, now_ms) { return false }
+        if ids.insert(id.clone()) {
+            if !state.buckets.contains(id) { new_count += 1 }
+            if rule.metric == "request" || rule.metric == "ip" { pending.push(i) }
+        }
+    }
+    if new_count + state.buckets.len() > MAX_SUBJECTS { return false }
+    for i in pending {
+        let rule = limits[i]
+        record(mut state, bucket_id(rule, model, ip), rule, ip, 1.0, now_ms)
+    }
+    true
+}
+
+priv fn settle_counters(mut state: State, limits: Vec<Limit>, model: str, ip: str,
+                        input: i64, output: i64, cost: f64, now_ms: i64) {
+    let charged: Set<str> = Set.new()
+    let prompt = std.num.max(input, 0).to_f64()
+    let completion = std.num.max(output, 0).to_f64()
+    for rule in limits {
+        let amount: f64 = match rule.metric {
+            "token" => prompt + completion,
+            "token_in" => prompt,
+            "token_out" => completion,
+            "cost" => cost,
+            _ => 0.0,
+        }
+        if amount <= 0.0 || !amount.is_finite() || !applies(rule, model, ip) { continue }
+        let id = bucket_id(rule, model, ip)
+        if charged.insert(id.clone()) { record(mut state, id, rule, ip, amount, now_ms) }
+    }
+}
+
+pub fn settle_usage(mut state: State, access: Access, model: str, input: i64, output: i64, cost: f64, now_ms: i64) {
+    if access.status != 200 { return }
+    if policy_limits(access) is .Some(limits) {
+        settle_counters(mut state, limits, model, access.client_ip, input, output, cost, now_ms)
+    }
+}
+
+priv fn upstream_limits(route: Route) -> Option<Vec<Limit>> {
+    let limits: Vec<Limit> = []
+    if route.byok || route.key_ref.is_empty() { return .Some(limits) }
+    let raw = zoaholic.json.get(route.preferences, "api_key_rate_limit")
+    if absent(raw) { return .Some(limits) }
+    let specific = false
+    let value = zoaholic.json.unquote(raw)
+    if is_object(raw) {
+        value = zoaholic.json.text(raw, "default")
+        for field in zoaholic.json.fields(raw) {
+            if field.key == "default" || field.key.is_empty() { continue }
+            if field.key == route.model || (!specific && route.model.contains(field.key)) {
+                value = zoaholic.json.unquote(field.value)
+                specific = true
+                if field.key == route.model { break }
+            }
+        }
+    }
+    if value.is_empty() { return .Some(limits) }
+    let base = Limit { owner: pool_owner(route.key_ref), per_model: specific }
+    if !add_windows(mut limits, base, value, true) { return .None }
+    .Some(limits)
+}
+
+pub fn upstream_usage(mut state: State, route: Route, input: i64, output: i64, now_ms: i64) {
+    if !live_reference(state, route.key_ref) { return }
+    if !route.byok {
+        let channel = channel_ref(route.provider, route.requested)
+        health_update(mut state, channel, true)
+        health_update(mut state, route.key_ref, true)
+        let _ = state.pauses.remove(channel)
+    }
+    if upstream_limits(route) is .Some(limits) {
+        settle_counters(mut state, limits, route.model, "", input, output, 0.0, now_ms)
+    }
+}

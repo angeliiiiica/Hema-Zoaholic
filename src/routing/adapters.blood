@@ -1,0 +1,144 @@
+namespace zoaholic.routing
+
+/// Reconcile aliases before channel overrides. A snake_case client setting
+/// and a camelCase override must never create competing fields on the wire.
+priv fn normalize_google(body: str, engine: str) -> str {
+    let values: Vec<zoaholic.json.Field> = []
+    let positions: Map<str, u64> = Map.new()
+    for pair in zoaholic.json.fields(body) {
+        let name = canonical_field(pair.key, engine)
+        if positions.lookup(name) is .Some(index) {
+            let old = values[index].value
+            let value = if is_object(old) && is_object(pair.value) {
+                zoaholic.json.merge(old, pair.value)
+            } else { pair.value.clone() }
+            values[index].value = value
+        } else {
+            positions.insert(name.clone(), values.len())
+            values.push(zoaholic.json.Field { key: name, value: pair.value.clone() })
+        }
+    }
+    zoaholic.json.object(values)
+}
+
+priv fn rename_field(raw: str, from_key: str, to_key: str) -> str {
+    let value = zoaholic.json.get(raw, from_key)
+    if value.is_empty() { return raw.clone() }
+    let result = zoaholic.json.remove(raw, from_key)
+    if !zoaholic.json.get(raw, to_key).is_empty() { return result }
+    zoaholic.json.set(result, to_key, value)
+}
+
+priv fn assist_tools(body: str) -> str {
+    let raw = zoaholic.json.get(body, "tools")
+    if !is_array(raw) { return body.clone() }
+    let tools = zoaholic.json.items(raw)
+    for tool in mut tools {
+        let normalized = rename_field(tool, "function_declarations", "functionDeclarations")
+        let declarations = zoaholic.json.get(normalized, "functionDeclarations")
+        if !is_array(declarations) { continue }
+        let list = zoaholic.json.items(declarations)
+        for entry in mut list { entry = rename_field(entry, "parameters", "parametersJsonSchema") }
+        tool = zoaholic.json.set(normalized, "functionDeclarations", zoaholic.json.array(list))
+    }
+    zoaholic.json.set(body, "tools", zoaholic.json.array(tools))
+}
+
+priv fn assist_body(route: Route, body: str) -> str {
+    let inner = normalize_google(body, "gemini")
+    inner = rename_field(inner, "tool_config", "toolConfig")
+    inner = assist_tools(inner)
+    let wrapped = zoaholic.json.set("{}", "request", inner)
+    wrapped = zoaholic.json.set(wrapped, "model", zoaholic.json.quote(route.model))
+    wrapped = zoaholic.json.set(wrapped, "project", zoaholic.json.quote(route.project))
+    if route.engine == "antigravity" {
+        let kind = if lower(route.model).contains("image") { "image_gen" } else { "agent" }
+        wrapped = zoaholic.json.set(wrapped, "requestType", zoaholic.json.quote(kind))
+        let credits = zoaholic.json.get(route.preferences, "enabledCreditTypes")
+        if !is_array(credits) { credits = zoaholic.json.get(route.preferences, "enabled_credit_types") }
+        if is_array(credits) { wrapped = zoaholic.json.set(wrapped, "enabledCreditTypes", credits) }
+    }
+    wrapped
+}
+
+priv fn vertex_messages(route: Route, body: str) -> str {
+    let out = zoaholic.json.remove(body, "model")
+    out = zoaholic.json.set(out, "stream", if route.stream { "true" } else { "" })
+    let version = zoaholic.json.text(out, "anthropic_version").trim()
+    if version.is_empty() || version == "2023-06-01" {
+        out = zoaholic.json.set(out, "anthropic_version", r#""vertex-2023-10-16""#)
+    }
+    let betas = zoaholic.json.get(out, "anthropic_beta")
+    if !betas.is_empty() {
+        let keep: Vec<str> = []
+        for item in texts(betas) {
+            if !item.starts_with("oauth-") && !item.starts_with("prompt-caching-scope-") && !item.starts_with("claude-code-") {
+                keep.push(item.clone())
+            }
+        }
+        out = zoaholic.json.set(out, "anthropic_beta", if keep.is_empty() { "" } else { std.json.encode(keep) })
+    }
+    let thinking = zoaholic.json.get(out, "thinking")
+    let model = lower(route.model)
+    let adaptive = zoaholic.json.text(thinking, "type") == "enabled" && !model.contains("claude-3")
+    if adaptive {
+        let budget = zoaholic.json.integer(thinking, "budget_tokens", 32768)
+        let effort = if budget <= 2048 { "low" } else if budget <= 8192 { "medium" }
+                     else if budget <= 24576 { "high" } else { "max" }
+        let updated = zoaholic.json.set(r#"{"type":"adaptive"}"#, "display", zoaholic.json.get(thinking, "display"))
+        out = zoaholic.json.set(out, "thinking", updated)
+        let settings = zoaholic.json.get(out, "output_config")
+        if zoaholic.json.get(settings, "effort").is_empty() {
+            let merged = zoaholic.json.set(settings, "effort", zoaholic.json.quote(effort))
+            out = zoaholic.json.set(out, "output_config", merged)
+        }
+    }
+    if adaptive || model.contains("-5") || model.contains("4-7") || model.contains("4-8") ||
+        model.contains("4.7") || model.contains("4.8") {
+        for key in ["temperature", "top_p", "top_k"] { out = zoaholic.json.remove(out, key) }
+    }
+    out
+}
+
+priv fn codex_body(body: str, compact: bool) -> str {
+    let out = zoaholic.json.set(body, "store", "false")
+    if zoaholic.json.text(out, "instructions").trim().is_empty() {
+        out = zoaholic.json.set(out, "instructions", r#""You are ChatGPT""#)
+    }
+    for key in ["max_tokens", "max_output_tokens", "max_completion_tokens", "stream_options"] {
+        out = zoaholic.json.remove(out, key)
+    }
+    let input = zoaholic.json.get(out, "input")
+    if input.starts_with("\"") {
+        let part = zoaholic.json.set(r#"{"type":"input_text"}"#, "text", input)
+        let row = zoaholic.json.set(r#"{"role":"user","type":"message"}"#, "content", zoaholic.json.array([part]))
+        out = zoaholic.json.set(out, "input", zoaholic.json.array([row]))
+    }
+    if compact { out = zoaholic.json.remove(out, "stream") }
+    else { out = zoaholic.json.set(out, "stream", "true") }
+    out
+}
+
+/// This layer runs after plugins, at the final transport boundary. Keep
+/// provider-specific envelopes out of the common dialect conversion path.
+pub fn finalize_body(route: Route, payload: str) -> str {
+    if media_route(route) { return media_body(route, payload) }
+    if route.count_tokens {
+        // Overrides and plugins may have added generation options that are
+        // rejected by the native token counting endpoint.
+        let out = payload.clone()
+        for key in ["max_tokens", "stream", "stop_sequences", "temperature", "top_p", "top_k", "metadata", "context_management"] {
+            out = zoaholic.json.remove(out, key)
+        }
+        return out
+    }
+    if route.responses_subpath && route.engine != "codex" { return zoaholic.json.remove(payload, "stream") }
+    match route.engine {
+        "aws" => bedrock_body(payload),
+        "vertex-claude" => vertex_messages(route, payload),
+        "vertex-gemini" => normalize_google(payload, "vertex-gemini"),
+        "gemini-cli" | "antigravity" => assist_body(route, payload),
+        "codex" => codex_body(payload, route.dialect == "passthrough"),
+        _ => payload.clone(),
+    }
+}

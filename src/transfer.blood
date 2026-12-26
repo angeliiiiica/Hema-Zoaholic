@@ -1,0 +1,470 @@
+namespace zoaholic
+
+priv fn release_transfer(mut job: Job) needs { zoaholic.net.IO } {
+    if job.handle != 0 {
+        zoaholic.net.IO.drop(job.handle)
+        job.handle = 0
+    }
+}
+
+priv fn release_provider(mut job: Job, mut app: App, now: i64, reusable: bool) needs { zoaholic.net.IO } {
+    if job.provider_ws.handle() == 0 { return }
+    app.ws_pool.release(mut job.provider_ws, now, app.epoch, reusable)
+    job.handle = 0
+}
+
+priv fn abandon(move job: Job, mut app: App, db: zoaholic.store.Database, now: i64)
+    needs { zoaholic.net.IO, zoaholic.store.SQLite } {
+    release_provider(mut job, mut app, now, false)
+    release_transfer(mut job)
+    if job.purpose == .Gateway {
+        add_attempt(mut job, 499, now)
+        store_call(job, mut app, db, 499, now)
+    }
+}
+
+priv fn finish_probe(job: Job, code: i32, body: str, now: i64, mut out: zoaholic.net.Output) {
+    let result = zoaholic.admin.channel_result(job.path, job.probe, code, body, elapsed(now, job.started))
+    out.json(result.status, tiered_balance(result.body, job.tier_info))
+}
+
+priv fn finish_catalog(job: Job, app: App, mut out: zoaholic.net.Output) {
+    let list = zoaholic.routing.models_with_discovery(app.config, job.access, job.dialect, job.answers)
+    render_catalog(list, job.model, job.dialect, mut out)
+}
+
+priv fn routed(job: Job) -> bool {
+    job.purpose == .Gateway || (job.purpose == .TestChannel && job.probe.virtual_route)
+}
+
+priv fn fail_call(mut job: Job, code: i32, mut app: App, db: zoaholic.store.Database,
+                  now: i64, mut out: zoaholic.net.Output) -> bool
+    needs { zoaholic.net.IO, zoaholic.store.SQLite } {
+    let acknowledged = job.provider_ws.acknowledged
+    release_provider(mut job, mut app, now, false)
+    release_transfer(mut job)
+    if job.purpose == .Catalog {
+        job.answers.push("")
+        job.index += 1
+        if job.index < job.routes.len() { return true }
+        finish_catalog(job, app, mut out)
+        return false
+    }
+    let status: i32 = if code < 400 || code > 599 { 502 } else { code }
+    if job.purpose == .InspectChannel {
+        finish_probe(job, status, "", now, mut out)
+        return false
+    }
+    let retry = false
+    if job.index < job.routes.len() {
+        let route = job.routes[job.index]
+        if routed(job) {
+            let n = std.num.min(job.body.len(), 8192u64)
+            let details = std.text.from_utf8_lossy(job.body.view_range(0, n))
+            retry = zoaholic.routing.failed(mut app.state, route, status, details, now)
+            status = zoaholic.routing.remap(route, status, details)
+            // Media submissions may have succeeded even if the response was
+            // interrupted. Replay only an explicit pre-generation rejection.
+            if zoaholic.routing.media_route(route) && (job.media.accepted ||
+                (code != 401 && code != 403 && code != 429)) { retry = false }
+        }
+        job.error_message = masked_error(app.config, route)
+        add_attempt(mut job, status, now)
+    }
+    job.last_error = status
+    // Once a semantic event has reached the caller, retrying would duplicate
+    // output or tool invocations. Finish the original stream in its dialect.
+    if out.status != 0 {
+        out.event(job.decoder.abort(status.to_i64()))
+        out.end()
+    } else if !acknowledged && retry && job.index + 1 < job.routes.len() && app.epoch == job.epoch {
+        job.index += 1
+        job.extra_tries = 0
+        return true
+    } else if job.purpose == .TestChannel {
+        finish_probe(job, status, "", now, mut out)
+        return false
+    } else {
+        let reason = if !job.error_message.is_empty() { job.error_message.clone() }
+                     else if status == 504 { "Upstream timed out" }
+                     else if status == 429 { "Upstream rate limit exceeded" }
+                     else { "Upstream request failed" }
+        out.problem(status, reason, job.dialect)
+    }
+    store_call(job, mut app, db, status, now)
+    false
+}
+
+priv fn conversion(job: Job, route: zoaholic.routing.Route, sending: bool) -> zoaholic.dialect.Context {
+    zoaholic.dialect.Context {
+        source: if sending { job.dialect.clone() } else { route.dialect.clone() },
+        target: if sending { route.dialect.clone() } else { job.dialect.clone() },
+        model: if sending { route.model.clone() } else { job.model.clone() },
+        id: job.id.clone(), created: job.started / 1000, legacy_thinking: job.legacy_thinking
+    }
+}
+
+priv fn make_body(job: Job, route: zoaholic.routing.Route, config: str) -> Option<str> {
+    let raw = if job.dialect == "passthrough" { job.payload.clone() }
+              else {
+                  let .Some(value) = zoaholic.dialect.request_with(job.payload, conversion(job, route, true), route.stream) else { return .None }
+                  value
+              }
+    let adjusted = zoaholic.routing.apply_overrides(route, raw)
+    .Some(zoaholic.routing.finalize_body(route, intercept_request(config, route, adjusted)))
+}
+
+priv fn provider_websocket(job: Job, route: zoaholic.routing.Route) -> bool {
+    job.purpose == .Gateway && route.stream && route.dialect == "responses" &&
+        (route.engine == "openai-responses" || route.engine == "codex") &&
+        zoaholic.json.flag(route.preferences, "websocket", false)
+}
+
+priv fn start_attempt(mut job: Job, mut app: App, db: zoaholic.store.Database, now: i64,
+                      mut out: zoaholic.net.Output) -> bool needs { zoaholic.net.IO, zoaholic.store.SQLite, zoaholic.security.Crypto } {
+    job.attempt = now
+    job.activity = now
+    job.first = 0
+    job.bedrock = zoaholic.routing.new_bedrock()
+    job.media = zoaholic.routing.new_media()
+    job.bytes_received = 0
+    job.content_seen = false
+    job.is_sse = false
+    job.usage = zoaholic.dialect.Usage {}
+    job.head = zoaholic.net.Head {}
+    job.body.clear()
+    if job.purpose == .InspectChannel {
+        let req = zoaholic.net.Upstream {
+            url: job.probe.url.clone(), method: job.probe.method.clone(), headers: job.probe.headers.clone(),
+            proxy: job.probe.proxy.clone(),
+            timeout: job.probe.timeout * 1000, restricted: !app.options.allow_private
+        }
+        job.handle = req.start("")
+    } else {
+        while job.index < job.routes.len() {
+            let route = job.routes[job.index]
+            job.legacy_thinking = job.dialect != "passthrough" && thinking_mode(app.config, route)
+            let discover = job.purpose == .Catalog
+            let uploaded = !job.upload.content_type.is_empty()
+            let payload = ""
+            if !discover && !uploaded {
+                let .Some(value) = make_body(job, route, app.config) else {
+                    job.last_error = 400
+                    job.index += 1
+                    continue
+                }
+                payload = value
+            }
+            if routed(job) && !zoaholic.routing.begin(mut app.state, route, now) {
+                job.index += 1
+                continue
+            }
+            let timeout = if job.purpose == .TestChannel { job.probe.timeout * 1000 }
+                          else if discover { 15000i64 }
+                          else if route.timeout_ms <= 0 { 86400000i64 }
+                          else { route.timeout_ms }
+            let beta = if route.engine == "claude" && (job.dialect == "claude" || job.path.starts_with("/v1/messages/")) { job.beta.clone() } else { "" }
+            let url = if zoaholic.routing.media_route(route) {
+                zoaholic.routing.media_start(mut job.media, route, payload, now, timeout, job.id)
+            } else { route.url.clone() }
+            let req = zoaholic.net.Upstream {
+                url, method: if discover { "GET" } else { "POST" },
+                headers: route.headers.clone(), proxy: route.proxy.clone(), timeout: timeout,
+                content_type: job.upload.content_type.clone(), beta,
+                aws_region: route.aws_region.clone(), aws_userpwd: route.aws_userpwd.clone(),
+                restricted: !app.options.allow_private && job.purpose == .TestChannel && !job.probe.virtual_route
+            }
+            let context = conversion(job, route, false)
+            job.decoder = if job.stream { zoaholic.dialect.stream_with(context) } else { zoaholic.dialect.collector(context) }
+            if uploaded {
+                let binary = rewrite_upload(job.upload, route.model)
+                job.handle = req.start(binary.view_of())
+            } else {
+                if provider_websocket(job, route) {
+                    let settings = zoaholic.ws.Settings {
+                        now, epoch: app.epoch, scope: job.access.key_id.clone(), max_response: app.options.max_response,
+                        header_ms: route.header_ms, allow_loopback: app.options.allow_private,
+                    }
+                    if app.ws_pool.begin(req, payload, settings) is .Some(channel) {
+                        job.handle = channel.handle()
+                        job.provider_ws = channel
+                    }
+                }
+                if job.handle == 0 { job.handle = req.start(payload) }
+            }
+            break
+        }
+        if job.index >= job.routes.len() {
+            if job.purpose == .Catalog { finish_catalog(job, app, mut out) }
+            else if job.purpose == .TestChannel { finish_probe(job, job.last_error, "", now, mut out) }
+            else {
+                let message = if job.last_error == 400 { "Unable to convert request for upstream" } else { "No available upstream" }
+                out.problem(job.last_error, message, job.dialect)
+                store_call(job, mut app, db, job.last_error, now)
+            }
+            return false
+        }
+    }
+    if job.handle == 0 { return fail_call(mut job, 502, mut app, db, now, mut out) }
+    true
+}
+
+priv fn success(mut job: Job, mut app: App, db: zoaholic.store.Database, now: i64)
+    needs { zoaholic.net.IO, zoaholic.store.SQLite } {
+    note_tier(mut app, job, now)
+    release_provider(mut job, mut app, now, true)
+    release_transfer(mut job)
+    if job.purpose != .Gateway { return }
+    add_attempt(mut job, job.head.status, now)
+    store_call(job, mut app, db, job.head.status, now)
+}
+
+priv fn binary_type(media: str) -> str {
+    if media.starts_with("audio/") || media == "image/png" || media == "image/jpeg" ||
+       media == "image/webp" || media == "text/plain" || media == "text/vtt" { return media.clone() }
+    if media == "application/json" || media.ends_with("+json") { return zoaholic.net.JSON }
+    "application/octet-stream"
+}
+
+priv fn finish_response(mut job: Job, mut app: App, db: zoaholic.store.Database,
+                        now: i64, mut out: zoaholic.net.Output) -> bool
+    needs { zoaholic.net.IO, zoaholic.store.SQLite } {
+    let status = job.head.status
+    if job.purpose == .Catalog || job.purpose == .InspectChannel {
+        let raw = job.body.to_str() ?? ""
+        if !zoaholic.json.valid(raw) { return fail_call(mut job, 502, mut app, db, now, mut out) }
+        release_transfer(mut job)
+        if job.purpose == .Catalog {
+            job.answers.push(raw)
+            job.index += 1
+            if job.index < job.routes.len() { return true }
+            finish_catalog(job, app, mut out)
+        } else { finish_probe(job, status, raw, now, mut out) }
+        return false
+    }
+    let route = job.routes[job.index]
+    if job.dialect == "passthrough" {
+        let media = binary_type(job.head.media)
+        if media == zoaholic.net.JSON {
+            let raw = job.body.to_str() ?? ""
+            if !zoaholic.json.valid(raw) { return fail_call(mut job, 502, mut app, db, now, mut out) }
+            let error = zoaholic.dialect.error_status(raw)
+            if error > 0 { return fail_call(mut job, error.to_i32(), mut app, db, now, mut out) }
+            job.usage = zoaholic.dialect.usage(raw, "chat")
+            if !zoaholic.json.get(raw, "model").is_empty() {
+                out.json(status, zoaholic.json.set(raw, "model", zoaholic.json.quote(job.model)), job.head.extra)
+            }
+        }
+        if out.status == 0 { out.reply(status, media, job.body.view_of(), job.head.extra) }
+        success(mut job, mut app, db, now)
+        return false
+    }
+    let body = job.body.to_str() ?? ""
+    if zoaholic.routing.media_route(route) {
+        let result = zoaholic.routing.media_response(mut job.media, route, body, now)
+        if result.status == 202 {
+            release_transfer(mut job)
+            if job.stream && job.purpose == .Gateway && !job.media.progress.is_empty() {
+                out.event(": ${job.media.progress}\n\n")
+            }
+            return true
+        }
+        if result.status != 200 { return fail_call(mut job, result.status, mut app, db, now, mut out) }
+        body = result.body
+    }
+    let converted: Option<str> = .None
+    if job.is_sse {
+        converted = job.decoder.assembled()
+    } else {
+        if !zoaholic.json.valid(body) { return fail_call(mut job, 502, mut app, db, now, mut out) }
+        let status_code = zoaholic.dialect.error_status(body)
+        if status_code != 0 { return fail_call(mut job, status_code.to_i32(), mut app, db, now, mut out) }
+        let retries = if zoaholic.routing.media_route(route) { 0i64 } else { retry_limit(app.config, route, body) }
+        if retries > 0 {
+            if job.extra_tries < retries && job.epoch == app.epoch {
+                job.extra_tries += 1
+                add_attempt(mut job, 502, now)
+                release_transfer(mut job)
+                return true
+            }
+            return fail_call(mut job, 502, mut app, db, now, mut out)
+        }
+        job.usage = zoaholic.dialect.usage(body, route.dialect)
+        if job.stream {
+            converted = zoaholic.dialect.stream_json_with(body, conversion(job, route, false))
+        } else {
+            converted = zoaholic.dialect.response_with(body, conversion(job, route, false))
+        }
+    }
+    let .Some(value) = converted else { return fail_call(mut job, 502, mut app, db, now, mut out) }
+    if job.is_sse && job.usage.total == 0 { job.usage = zoaholic.dialect.usage(value, job.dialect) }
+    if job.purpose == .TestChannel { finish_probe(job, status, value, now, mut out) }
+    else if job.stream { out.event(value, job.head.extra); out.end() }
+    else { out.json(status, value, job.head.extra) }
+    success(mut job, mut app, db, now)
+    false
+}
+
+priv fn pump_stream(mut job: Job, done: bool, mut app: App, db: zoaholic.store.Database,
+                    now: i64, mut out: zoaholic.net.Output) -> bool
+    needs { zoaholic.net.IO, zoaholic.store.SQLite } {
+    let frames = job.decoder.feed_bytes(job.body.view_of())
+    job.body.clear()
+    if done && !job.decoder.done { frames.push(job.decoder.finish()) }
+    job.usage = job.decoder.usage
+    if job.decoder.failed && !job.decoder.semantic && out.status == 0 {
+        let code = job.decoder.status.to_i32()
+        return fail_call(mut job, code, mut app, db, now, mut out)
+    }
+    if !frames.is_empty() {
+        out.event(frames, job.head.extra)
+        job.activity = now
+    }
+    if job.decoder.failed {
+        let code = job.decoder.status.to_i32()
+        return fail_call(mut job, code, mut app, db, now, mut out)
+    }
+    if job.decoder.done {
+        if !job.stream { return finish_response(mut job, mut app, db, now, mut out) }
+        if out.status == 0 { return fail_call(mut job, 502, mut app, db, now, mut out) }
+        out.end()
+        success(mut job, mut app, db, now)
+        return false
+    }
+    true
+}
+
+/// WebSocket frames are converted to canonical SSE before the same decoder,
+/// stream/error handling and accounting shared with an HTTP provider.
+priv fn advance_provider(mut job: Job, mut app: App, db: zoaholic.store.Database, now: i64,
+                         mut out: zoaholic.net.Output) -> bool
+    needs { zoaholic.net.IO, zoaholic.store.SQLite, zoaholic.security.Crypto } {
+    match job.provider_ws.poll(now, mut job.body) {
+        .Waiting => (),
+        .Failed(code) => return fail_call(mut job, code, mut app, db, now, mut out),
+        .Fallback => {
+            if job.provider_ws.acknowledged || out.status != 0 || job.epoch != app.epoch {
+                return fail_call(mut job, 502, mut app, db, now, mut out)
+            }
+            let http = job.provider_ws.retry_http(now)
+            release_provider(mut job, mut app, now, false)
+            job.handle = http
+            if job.handle == 0 { return fail_call(mut job, 502, mut app, db, now, mut out) }
+            return true
+        },
+        .Events => {
+            job.bytes_received += job.body.len()
+            if job.bytes_received > app.options.max_response {
+                return fail_call(mut job, 502, mut app, db, now, mut out)
+            }
+            if !job.content_seen {
+                job.first = now
+                job.content_seen = true
+                job.is_sse = true
+                job.head = zoaholic.net.Head { status: 200, media: "text/event-stream" }
+            }
+            if !pump_stream(mut job, false, mut app, db, now, mut out) { return false }
+            if job.handle == 0 { return true }
+        },
+    }
+    let interval = job.routes[job.index].keepalive_ms
+    if out.status != 0 && interval > 0 && elapsed(now, job.activity) >= interval {
+        out.event(": keepalive\n\n")
+        job.activity = now
+    }
+    true
+}
+
+/// Polls share the initial attempt's credentials, accounting and deadline.
+/// Only the original POST reserves an upstream slot. The event loop keeps
+/// serving other sockets while it waits for the next status check.
+priv fn media_poll(mut job: Job, mut app: App, db: zoaholic.store.Database, now: i64,
+                   mut out: zoaholic.net.Output) -> bool needs { zoaholic.net.IO, zoaholic.store.SQLite } {
+    if now >= job.media.deadline { return fail_call(mut job, 504, mut app, db, now, mut out) }
+    if now < job.media.next_ms { return true }
+    let route = job.routes[job.index]
+    job.activity = now
+    job.bytes_received = 0
+    job.head = zoaholic.net.Head {}
+    job.body.clear()
+    let next = zoaholic.net.Upstream {
+        url: job.media.url.clone(), method: "GET", headers: route.headers.clone(), proxy: route.proxy.clone(),
+        timeout: std.num.min(job.media.deadline - now, 30000i64),
+        restricted: !app.options.allow_private && job.purpose == .TestChannel && !job.probe.virtual_route,
+    }
+    job.handle = next.start("")
+    if job.handle == 0 { return fail_call(mut job, 502, mut app, db, now, mut out) }
+    true
+}
+
+/// Returns true only while an upstream transfer, a status poll or a retry is pending.
+priv fn advance(mut job: Job, mut app: App, db: zoaholic.store.Database, now: i64,
+                mut out: zoaholic.net.Output) -> bool needs { std.sys.Fs, std.sys.Stdio, zoaholic.net.IO, zoaholic.store.SQLite, zoaholic.security.Crypto } {
+    if job.exchange.is_some() { return exchange_step(mut job, mut app, db, now, mut out) }
+    if job.handle == 0 {
+        if job.epoch != app.epoch {
+            if job.media.accepted { return fail_call(mut job, 409, mut app, db, now, mut out) }
+            out.problem(409, "Configuration changed, please retry")
+            return false
+        }
+        if job.media.accepted { return media_poll(mut job, mut app, db, now, mut out) }
+        return start_attempt(mut job, mut app, db, now, mut out)
+    }
+    if job.provider_ws.handle() != 0 { return advance_provider(mut job, mut app, db, now, mut out) }
+    let active = job.purpose == .Gateway || job.purpose == .TestChannel
+    if job.head.status == 0 {
+        job.head = zoaholic.net.response_head(job.handle)
+        if job.head.status == 0 && active {
+            let limit = job.routes[job.index].header_ms
+            let since = if job.media.accepted { job.activity } else { job.attempt }
+            if limit > 0 && elapsed(now, since) > limit {
+                return fail_call(mut job, 504, mut app, db, now, mut out)
+            }
+        }
+    }
+    let status = job.head.status
+    let received = zoaholic.net.IO.pending(job.handle, 0)
+    let ok = status >= 200 && status < 300
+    let limit = if !ok { 65536u64 } else if !active { std.num.min(app.options.max_response, 8388608u64) }
+                else { app.options.max_response }
+    if received > 0 {
+        job.bytes_received += received
+        if job.bytes_received > limit || !zoaholic.net.pull(job.handle, mut job.body, limit) {
+            return fail_call(mut job, if ok { 502 } else { status }, mut app, db, now, mut out)
+        }
+        if !job.content_seen {
+            job.first = now
+            job.content_seen = true
+            job.is_sse = job.head.media == "text/event-stream" &&
+                !(active && zoaholic.routing.media_route(job.routes[job.index]))
+        }
+    }
+    let result = zoaholic.net.IO.result(job.handle)
+    if !ok {
+        if status > 0 && (result >= 0 || job.body.len() >= 8192) {
+            return fail_call(mut job, status, mut app, db, now, mut out)
+        }
+        if result >= 0 { return fail_call(mut job, if result == 28 { 504 } else { 502 }, mut app, db, now, mut out) }
+        return true
+    }
+    if active && job.head.media == "application/vnd.amazon.eventstream" && job.routes[job.index].engine == "aws" {
+        job.is_sse = true
+        if !zoaholic.routing.bedrock_sse(mut job.bedrock, mut job.body, result == 0) {
+            return fail_call(mut job, 502, mut app, db, now, mut out)
+        }
+    }
+    if active && job.is_sse && (job.dialect != "passthrough" || job.stream) {
+        if received > 0 || result == 0 {
+            if !pump_stream(mut job, result == 0, mut app, db, now, mut out) { return false }
+            if job.handle == 0 { return true }
+        }
+        let interval = job.routes[job.index].keepalive_ms
+        if out.status != 0 && interval > 0 && elapsed(now, job.activity) >= interval {
+            out.event(": keepalive\n\n")
+            job.activity = now
+        }
+    }
+    if result > 0 { return fail_call(mut job, if result == 28 { 504 } else { 502 }, mut app, db, now, mut out) }
+    if result == 0 { return finish_response(mut job, mut app, db, now, mut out) }
+    true
+}

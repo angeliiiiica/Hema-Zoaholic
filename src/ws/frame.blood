@@ -1,0 +1,90 @@
+namespace zoaholic.ws
+
+/// A connection accepts one active response.create and at most one queued
+/// message. The socket provides backpressure for further pipelined calls.
+pub struct Session {
+    pub closing: bool = false
+    pub queued: Option<str> = .None
+    priv fragments: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv fragmented: bool = false
+}
+
+pub fn session() -> Session { Session {} }
+
+pub fn Session.partial(s: Session) -> bool { s.fragmented }
+
+pub fn Session.readable(s: Session, input: std.bytes.Bytes) -> bool {
+    if s.closing { return false }
+    if s.queued.is_none() || input.is_empty() { return true }
+    // Receive control traffic while the previous completion is in flight.
+    (input.view_of()[0] & 8) != 0
+}
+
+pub fn Session.close(mut s: Session, mut output: std.bytes.Bytes, code: u16) {
+    if s.closing { return }
+    let payload = std.bytes.Bytes.new()
+    payload.push_u16_be(code)
+    http.ws_encode_frame_into(mut output, true, http.WS_OPCODE_CLOSE, payload, .None)
+    s.closing = true
+}
+
+// The standard decoder reports invalid UTF-8 in a single text frame as
+// Malformed. Distinguish it from an invalid or non-minimal length encoding.
+priv fn malformed_code(rx: [u8]) -> u16 {
+    if rx.len < 2 || rx[0] != 0x81 { return 1002 }
+    let length = rx[1] & 0x7f
+    if length == 126 && (rx.len < 4 || std.bytes.load_u16_be(rx, 2) < 126) { return 1002 }
+    if length == 127 {
+        if rx.len < 10 || rx[2] >= 128 || std.bytes.load_u64_be(rx, 2) < 65536 { return 1002 }
+    }
+    1007
+}
+
+priv fn accept_frame(mut s: Session, frame: http.WsFrame, mut output: std.bytes.Bytes) {
+    if frame.opcode == http.WS_OPCODE_CLOSE {
+        http.ws_encode_frame_into(mut output, true, http.WS_OPCODE_CLOSE, frame.payload, .None)
+        s.closing = true
+    } else if frame.opcode == http.WS_OPCODE_PING {
+        http.ws_encode_frame_into(mut output, true, http.WS_OPCODE_PONG, frame.payload, .None)
+    } else if frame.opcode == http.WS_OPCODE_TEXT && frame.fin {
+        if (try std.text.from_utf8(frame.payload)).ok() is .Some(text) { s.queued = .Some(text) }
+        else { s.close(mut output, 1007) }
+    } else if frame.opcode == http.WS_OPCODE_TEXT || frame.opcode == http.WS_OPCODE_CONTINUATION {
+        s.fragments.push_bytes(frame.payload)
+        s.fragmented = !frame.fin
+        if frame.fin {
+            let payload = std.mem.replace(mut s.fragments, std.bytes.Bytes.new())
+            if (try payload.to_str()).ok() is .Some(text) { s.queued = .Some(text) }
+            else { s.close(mut output, 1007) }
+        }
+    }
+}
+
+/// Decode one frame. Return false to wait for more bytes, dispatch a queued
+/// request or drain a close reply. No allocation depends on an unverified
+/// length. Control frames may be interleaved with fragmented text.
+pub fn Session.consume(mut s: Session, mut input: std.bytes.Bytes, mut output: std.bytes.Bytes, limit: u64) -> bool {
+    if !s.readable(input) || input.len() < 2 { return false }
+    let opcode = input.view_of()[0] & 15
+    if (input.view_of()[1] & 0x80) == 0 || (input.view_of()[0] & 0x70) != 0
+        || (opcode == http.WS_OPCODE_CONTINUATION && !s.fragmented)
+        || ((opcode == http.WS_OPCODE_TEXT || opcode == http.WS_OPCODE_BINARY) && s.fragmented) {
+        s.close(mut output, 1002)
+        return false
+    }
+    if opcode == http.WS_OPCODE_BINARY {
+        s.close(mut output, 1003)
+        return false
+    }
+    let remaining = if opcode >= 8 { 125u64 } else { limit - std.num.min(limit, s.fragments.len()) }
+    match http.ws_decode_frame(input.view_of(), remaining) {
+        .Incomplete => false,
+        .Malformed => { s.close(mut output, malformed_code(input.view_of())); false },
+        .TooLarge { .. } => { s.close(mut output, 1009); false },
+        .Frame { frame, consumed } => {
+            input.consume(consumed)
+            accept_frame(mut s, frame, mut output)
+            !s.closing
+        },
+    }
+}

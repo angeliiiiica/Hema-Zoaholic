@@ -1,0 +1,129 @@
+/// Raw JSON utilities for configuration and the HTTP boundary. Empty text
+/// represents a missing member. The string "null" is a present JSON null.
+namespace zoaholic.json
+
+pub struct Field {
+    pub key: str
+    pub value: str
+}
+
+pub fn quote(value: str) -> str { std.json.encode(value) }
+pub fn unquote(raw: str) -> str { std.json.decode<str>(raw) ?? "" }
+
+pub fn get(obj: str, key: str) -> str {
+    let cursor = std.json.Cursor.new(obj).field(key) ?? return ""
+    let bytes = cursor.raw() ?? return ""
+    std.text.from_utf8_slice(bytes) ?? ""
+}
+
+pub fn text(obj: str, key: str) -> str {
+    std.json.Cursor.new(obj).str_or(key, "") ?? ""
+}
+
+pub fn flag(obj: str, key: str, fallback: bool) -> bool {
+    std.json.Cursor.new(obj).bool_or(key, fallback) ?? fallback
+}
+
+pub fn integer(obj: str, key: str, fallback: i64) -> i64 {
+    std.json.Cursor.new(obj).i64_or(key, fallback) ?? fallback
+}
+
+pub fn number(obj: str, key: str, fallback: f64) -> f64 {
+    std.json.Cursor.new(obj).f64_or(key, fallback) ?? fallback
+}
+
+pub fn fields(obj: str) -> Vec<Field> {
+    try {
+        let cursor = std.json.Cursor.new(obj)
+        let out: Vec<Field> = []
+        while cursor.next_field()? is .Some(f) {
+            let raw = std.text.from_utf8_slice(f.value.raw()?) ?? ""
+            out.push(Field { key: f.key_str()?, value: raw })
+        }
+        if cursor.at_end() { out } else { [] }
+    } catch { std.json.Bad { .. } => [] }
+}
+
+pub fn items(arr: str) -> Vec<str> {
+    try {
+        let cursor = std.json.Cursor.new(arr)
+        let out: Vec<str> = []
+        while cursor.next_elem()? is .Some(element) {
+            out.push(std.text.from_utf8_slice(element.raw()?) ?? "")
+        }
+        if cursor.at_end() { out } else { [] }
+    } catch { std.json.Bad { .. } => [] }
+}
+
+pub fn array(values: Vec<str>) -> str { "[${std.text.join(values, ",")}]" }
+
+pub fn object(entries: Vec<Field>) -> str {
+    let out: str = "{"
+    for pair in entries {
+        if pair.value.is_empty() { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push(quote(pair.key))
+        out.push(":")
+        out.push(pair.value)
+    }
+    out.push("}")
+    out
+}
+
+/// Callers supply JSON values, using quote() for text. Empty raw deletes.
+pub fn set(obj: str, key: str, raw: str) -> str {
+    let pairs = fields(obj)
+    for entry in mut pairs {
+        if entry.key == key {
+            entry.value = raw.clone()
+            return object(pairs)
+        }
+    }
+    pairs.push(Field { key: key.clone(), value: raw.clone() })
+    object(pairs)
+}
+
+pub fn remove(obj: str, key: str) -> str { set(obj, key, "") }
+
+pub fn merge(obj: str, patch: str) -> str {
+    let pairs = fields(obj)
+    for item in fields(patch) {
+        let found = for entry in mut pairs {
+            if entry.key == item.key {
+                entry.value = item.value.clone()
+                break true
+            }
+        } else { false }
+        if !found { pairs.push(item.clone()) }
+    }
+    object(pairs)
+}
+
+/// An ambiguous member name at any depth could let the routing check
+/// interpret a different value from a downstream decoder.
+priv fn unique(node: std.json.DocNode) -> bool {
+    if node.is_array() {
+        let iter = node.elems()
+        while iter.next(node) is .Some(child) {
+            if !unique(child) { return false }
+        }
+    } else if node.is_object() {
+        let iter = node.fields()
+        let keys: Vec<str> = []
+        while iter.next(node) is .Some(pair) {
+            keys.push(pair.key_str())
+            if !unique(pair.value) { return false }
+        }
+        keys.sort()
+        for i in 1..keys.len() {
+            if keys[i - 1] == keys[i] { return false }
+        }
+    }
+    true
+}
+
+pub fn valid(raw: str) -> bool {
+    let options = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+    let doc = std.json.Doc.parse_with(raw, options) ?? return false
+    unique(doc.root())
+}

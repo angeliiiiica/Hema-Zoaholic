@@ -1,0 +1,147 @@
+namespace zoaholic.routing
+
+priv fn valid_seconds(field: str, raw: str) -> bool {
+    let seconds = std.json.decode<f64>(raw) ?? return false
+    if !seconds.is_finite() { return false }
+    if field == "model_timeout" { return seconds > 0.0 }
+    if field == "keepalive_interval" { return seconds.floor() == seconds }
+    true
+}
+
+priv fn validate_prefs(prefs: str) -> str {
+    if absent(prefs) { return "" }
+    if !is_object(prefs) { return "preferences must be an object" }
+    for field in ["model_timeout", "stream_header_timeout", "header_timeout", "keepalive_interval"] {
+        let raw = zoaholic.json.get(prefs, field)
+        if absent(raw) { continue }
+        if is_object(raw) {
+            let known: Set<str> = Set.new()
+            for item in zoaholic.json.fields(raw) {
+                let name = lower(item.key)
+                if name.is_empty() || !known.insert(name) { return "Invalid or duplicate model in $field" }
+                if !valid_seconds(field, item.value) { return "Invalid seconds for $field" }
+            }
+        } else if !valid_seconds(field, raw) { return "Invalid seconds for $field" }
+    }
+    let limits: Vec<Limit> = []
+    if !add_policy(mut limits, "", prefs) { return "Invalid quota or rate limit" }
+    if !add_rate_limits(mut limits, "", zoaholic.json.get(prefs, "api_key_rate_limit")) {
+        return "Invalid upstream API key rate limit"
+    }
+    for key in ["excluded_channels", "excluded_models"] {
+        let raw = zoaholic.json.get(prefs, key)
+        if !valid_strings(raw) { return "Invalid $key" }
+    }
+    let headers = zoaholic.json.get(prefs, "headers")
+    if !absent(headers) && !is_object(headers) { return "Headers must be an object" }
+    for field in zoaholic.json.fields(headers) {
+        if !valid_header_name(field.key) || !safe_text(header_value(field.value)) {
+            return "Invalid upstream header"
+        }
+    }
+    ""
+}
+
+priv fn valid_strings(raw: str) -> bool {
+    if absent(raw) { return true }
+    for item in single_or_array(raw) {
+        if !item.starts_with("\"") || !safe_text(zoaholic.json.unquote(item)) { return false }
+    }
+    true
+}
+
+priv fn validate_mapping(raw: str, channel: bool) -> str {
+    let groups = zoaholic.json.get(raw, "groups")
+    if !valid_strings(groups) || !valid_strings(zoaholic.json.get(raw, "group")) { return "Invalid groups" }
+    let models_raw = zoaholic.json.get(raw, "model")
+    for item in single_or_array(models_raw) {
+        if is_object(item) {
+            let fields = zoaholic.json.fields(item)
+            if fields.is_empty() || (!channel && fields.len() != 1) { return "Invalid model mapping" }
+            for pair in fields {
+                if pair.key.trim().is_empty() || !safe_text(pair.key) { return "Invalid model identifier" }
+                if channel && (zoaholic.json.unquote(pair.value).trim().is_empty() ||
+                    !safe_text(zoaholic.json.unquote(pair.value))) { return "Invalid model alias" }
+            }
+        } else if !item.starts_with("\"") || !safe_text(zoaholic.json.unquote(item)) {
+            return "Invalid model rule"
+        }
+    }
+    validate_prefs(zoaholic.json.get(raw, "preferences"))
+}
+
+priv fn validate_channel(ch: str, sub: bool) -> str {
+    if !is_object(ch) { return "Invalid provider" }
+    let name = zoaholic.json.text(ch, "provider").trim()
+    if (!sub && name.is_empty()) || !safe_text(name) { return "Invalid provider name" }
+    if sub && zoaholic.json.text(ch, "engine").trim().is_empty() { return "Missing sub-channel engine" }
+    let base = zoaholic.json.text(ch, "base_url").trim()
+    if !base.is_empty() && !valid_base(base) { return "Invalid provider base URL" }
+    let keys = single_or_array(zoaholic.json.get(ch, "api"))
+    for item in keys {
+        if is_object(item) {
+            let pair = zoaholic.json.fields(item)
+            if pair.len() != 1 || !safe_text(pair[0].key) { return "Invalid provider credential" }
+        } else if item.starts_with("\"") {
+            if !safe_text(zoaholic.json.unquote(item)) { return "Invalid provider credential" }
+        } else if (try std.num.parse_u64(item)).ok().is_none() { return "Invalid provider credential" }
+    }
+    validate_mapping(ch, true)
+}
+
+priv fn validate_virtuals(prefs: str) -> str {
+    let virtuals = zoaholic.json.get(prefs, "virtual_models")
+    if absent(virtuals) { return "" }
+    if !is_object(virtuals) { return "virtual_models must be an object" }
+    for field in zoaholic.json.fields(virtuals) {
+        if field.key.trim().is_empty() || !safe_text(field.key) || !is_object(field.value) { return "Invalid virtual model" }
+        let chain = zoaholic.json.get(field.value, "chain")
+        if !absent(chain) && !is_array(chain) { return "Virtual model chain must be an array" }
+        for node in zoaholic.json.items(chain) {
+            let kind = lower(zoaholic.json.text(node, "type"))
+            if !is_object(node) || (!kind.is_empty() && kind != "model" && kind != "channel") ||
+                zoaholic.json.text(node, "value").trim().is_empty() { return "Invalid virtual model target" }
+        }
+    }
+    ""
+}
+
+/// A failed validation produces a generic diagnostic. Do not reflect a
+/// credential, user-supplied header value, IP address or private URL.
+pub fn validate(config: str) -> str {
+    if !is_object(config.trim()) || !zoaholic.json.valid(config) { return "Invalid or ambiguous JSON configuration" }
+    let prefs = zoaholic.json.get(config, "preferences")
+    let global_error = validate_prefs(prefs)
+    if !global_error.is_empty() { return global_error }
+    if !valid_blacklist(zoaholic.json.get(config, "ip_blacklist")) { return "Invalid global ip_blacklist" }
+    let tree = forest(config)
+    if !tree.error.is_empty() { return tree.error }
+    for key in tree.keys {
+        let error = validate_mapping(key.raw, false)
+        if !error.is_empty() { return error }
+    }
+    let raw = zoaholic.json.get(config, "providers")
+    if !raw.is_empty() && !is_array(raw) { return "providers must be an array" }
+    let names: Set<str> = Set.new()
+    let local = local_keys(config)
+    for ch in zoaholic.json.items(raw) {
+        let error = validate_channel(ch, false)
+        if !error.is_empty() { return error }
+        if !safe_provider(local, ch) { return "A gateway key cannot be an upstream credential or identifier" }
+        let name = zoaholic.json.text(ch, "provider").trim()
+        if !names.insert(name.clone()) { return "Duplicate provider name" }
+        let subs = zoaholic.json.get(ch, "sub_channels")
+        if !absent(subs) && !is_array(subs) { return "sub_channels must be an array" }
+        let children = zoaholic.json.items(subs)
+        let siblings: Set<str> = Set.new()
+        for i in 0..children.len() {
+            let sub = children[i]
+            let sub_error = validate_channel(sub, true)
+            if !sub_error.is_empty() { return sub_error }
+            let label = subchannel_name(name, sub, i, mut siblings)
+            if label.is_empty() || !names.insert(label) { return "Duplicate sub-channel name" }
+            if !safe_provider(local, sub) { return "A gateway key cannot be an upstream credential or identifier" }
+        }
+    }
+    validate_virtuals(prefs)
+}

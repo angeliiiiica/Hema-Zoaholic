@@ -1,0 +1,66 @@
+namespace zoaholic.routing
+
+test "credentials and roles are never inherited, fresh config changes do not alter request identity" {
+    let config = r#"{"api_keys":[{"id":"leaf","parent_id":"middle","api":"child","preferences":{"flag":false}},{"id":"root","api":"top","role":"admin","groups":["a"],"preferences":{"flag":true,"created_at":1,"quota":{"token":"2/day"}}},{"id":"middle","parent_id":"root","api":"mid","model":[]}]}"#
+    let auth = authenticate(config, "child", "")
+    assert auth.status == 200 && !auth.admin
+    assert auth.ancestors == r#"["root","middle"]"#
+    assert auth.chain.len() == 3
+    assert auth.chain[2].groups == ["a"] && auth.chain[2].models.is_empty()
+    assert !zoaholic.json.flag(auth.chain[2].prefs, "flag", true)
+    assert zoaholic.json.get(auth.chain[2].prefs, "created_at").is_empty()
+    assert zoaholic.json.get(auth.chain[2].prefs, "quota") == r#"{"token":"2/day"}"#
+    assert authenticate(config, "top", "").admin
+    assert !authenticate(config, "mid", "").admin
+    assert admin_access(config, "").key_id == "root"
+    let next = config.replace(r#""role":"admin""#, r#""enabled":false"#)
+    assert authenticate(next, "child", "").status == 403
+    assert auth.ancestors == r#"["root","middle"]"#
+}
+
+test "invalid relationships, duplicate identities and malformed tokens fail closed" {
+    for keys in [
+        r#"[{"id":"a","api":"one","parent_id":"a"}]"#,
+        r#"[{"id":"a","api":"one","parent_id":"b"},{"id":"b","api":"two","parent_id":"a"}]"#,
+        r#"[{"id":"a","api":"one","parent_id":"b"}]"#,
+        r#"[{"id":"a","api":"one"},{"id":"a","api":"two"}]"#,
+        r#"[{"id":"a","api":"one"},{"id":"b","api":" one "}]"#,
+        r#"[{"id":"a","api":"one","parent_id":false}]"#,
+        r#"[{"id":null,"api":"one"}]"#,
+        r#"[{"id":"invalid/id","api":"one"}]"#,
+        r#"[{"id":"a","api":"one","ip_blacklist":"invalid"}]"#,
+    ] {
+        let cfg = zoaholic.json.set("{}", "api_keys", keys)
+        assert !forest(cfg).error.is_empty()
+        assert authenticate(normalize(cfg), "one", "").status == 403
+    }
+    let config = r#"{"api_keys":[{"api":"a"}]}"#
+    for token in ["", "a ", " a", "a,b", "a\n", "a\t", "a\r\nb", "aa"] {
+        assert authenticate(config, token, "").status == 403
+    }
+    let generated = normalize(config)
+    assert generated == normalize(generated)
+    assert authenticate(generated, "a", "").key_id == zoaholic.security.legacy_id("a")
+}
+
+test "global and inherited IP restrictions apply to API users and administrative sessions" {
+    let config = r#"{"ip_blacklist":"192.0.2.1, 2001:db8::/32","api_keys":[{"id":"root","api":"top","role":"admin","ip_blacklist":["198.51.100.24/24"]},{"id":"leaf","api":"child","parent_id":"root","ip_blacklist":[]}]}"#
+    for ip in ["192.0.2.1", "2001:db8::2", "198.51.100.3"] {
+        assert !admin_allowed(config, ip)
+        assert authenticate(config, "child", ip).status == 403
+        assert authenticate(config, "top", ip).status == 403
+    }
+    assert admin_allowed(config, "192.0.2.2")
+    assert authenticate(config, "child", "192.0.2.2").status == 200
+}
+
+test "BYOK longest prefix wins but cannot become an administrator" {
+    let config = r#"{"api_keys":[{"id":"a","api":"bring-*"},{"id":"b","api":"bring-x-*","role":"admin"},{"id":"c","api":"bring-x-static"}]}"#
+    let found = authenticate(config, "bring-x-private", "")
+    assert found.key_id == "b" && !found.admin && found.byok == "private"
+    let exact = authenticate(config, "bring-x-static", "")
+    assert exact.key_id == "c" && exact.byok.is_empty()
+    for invalid in ["bring-x-", "bring-x-*", "bring-*", "bring-"] {
+        assert authenticate(config, invalid, "").status == 403
+    }
+}

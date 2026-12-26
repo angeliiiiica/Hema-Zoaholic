@@ -1,0 +1,71 @@
+namespace zoaholic.dialect
+
+priv fn status_code(n: Node) -> i64 {
+    let code = n.integer()
+    if code >= 400 && code <= 599 { return code }
+    let name = n.value().ascii_lower_str()
+    if name == "resource_exhausted" || name == "rate_limit_error" || name == "rate_limit_exceeded"
+        || name == "rate_limit_exhausted" || name == "insufficient_quota" { return 429 }
+    if name == "unavailable" || name == "overloaded_error" || name == "overloaded"
+        || name == "server_is_overloaded" || name == "service_unavailable_error" { return 503 }
+    if name == "deadline_exceeded" || name == "timeout_error" { return 504 }
+    if name == "unauthenticated" || name == "authentication_error" || name == "invalid_api_key" { return 401 }
+    if name == "permission_denied" || name == "permission_error" { return 403 }
+    if name == "not_found" || name == "not_found_error" { return 404 }
+    if name == "aborted" { return 409 }
+    if name == "invalid_argument" || name == "invalid_request_error" || name == "context_length_exceeded" { return 400 }
+    0
+}
+
+// Only inspect protocol envelopes. The same strings inside assistant text,
+// tool parameters or user data have no bearing on provider health.
+priv fn envelope_status(root: Node, event: str, depth: u64) -> i64 {
+    if depth > 5 { return 0 }
+    let kind = root.text("type")
+    let failed = event == "error" || event == "response.failed" || kind == "error" || kind == "response.failed"
+        || root.text("status") == "failed" || root.get("response").text("status") == "failed"
+    let choices = root.get("choices")
+    let error = root.get("error")
+    if !error.exists() { error = root.get("response").get("error") }
+    if !error.exists() {
+        for i in 0..choices.count() {
+            if choices.at(i).get("error").exists() { error = choices.at(i).get("error"); break }
+        }
+    }
+    if !failed {
+        if !error.exists() || (error.string() && error.value().is_empty()) { return 0 }
+        if error.object() && error.keys().is_empty() { return 0 }
+        if !error.object() && !error.string() && !error.boolean() && error.integer() == 0 { return 0 }
+    }
+    for field in ["status_code", "status", "code", "type", "state"] {
+        let code = status_code(error.get(field))
+        if code != 0 { return code }
+        let outer = status_code(root.get(field))
+        if outer != 0 { return outer }
+    }
+    if error.object() {
+        let nested = envelope_status(error, "", depth + 1)
+        if nested != 0 { return nested }
+    }
+    let details = root.get("details")
+    if details.object() {
+        let nested = envelope_status(details, "", depth + 1)
+        if nested != 0 { return nested }
+    }
+    502
+}
+
+/// Return zero for a non-error envelope, or the provider's HTTP-equivalent
+/// status for an error carried inside an otherwise successful response.
+pub fn error_status(body: str) -> i64 {
+    let parsed = parse_json(body)
+    envelope_status(node(parsed), "", 0)
+}
+
+test "protocol errors respect nested status and ignore model output" {
+    assert error_status(r#"{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded"}}}"#) == 429
+    assert error_status(r#"{"error":{"status":"RESOURCE_EXHAUSTED"}}"#) == 429
+    assert error_status(r#"{"type":"error","error":{"type":"overloaded_error"}}"#) == 503
+    assert error_status(r#"{"choices":[{"error":{"code":"400"}}]}"#) == 400
+    assert error_status(r#"{"choices":[{"message":{"content":"error","tool_calls":[{"function":{"arguments":"rate_limit_error"}}]}}],"error":{}}"#) == 0
+}

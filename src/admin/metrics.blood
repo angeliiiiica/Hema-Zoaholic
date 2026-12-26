@@ -1,0 +1,194 @@
+namespace zoaholic.admin
+
+/// Additive quantities are retained until the final projection. In particular,
+/// speed is total generated tokens / eligible generation time, not a mean of
+/// heterogeneous per-request rates.
+priv struct Totals {
+    requests: i64 = 0
+    success: i64 = 0
+    prompt: i64 = 0
+    completion: i64 = 0
+    total: i64 = 0
+    cached: i64 = 0
+    created: i64 = 0
+    cost: f64 = 0.0
+    first_sum: f64 = 0.0
+    first_count: i64 = 0
+    generated: i64 = 0
+    generation_time: f64 = 0.0
+    last: i64 = 0
+}
+
+priv fn observe(mut sums: Totals, row: Sample) {
+    sums.requests += 1
+    if row.success { sums.success += 1 }
+    sums.prompt += row.prompt
+    sums.completion += row.completion
+    sums.total += row.total
+    sums.cached += row.cached
+    sums.created += row.created
+    sums.cost += row.cost
+    if row.first > 0.0 {
+        sums.first_sum += row.first
+        sums.first_count += 1
+        if row.elapsed > row.first && row.completion > 0 {
+            sums.generated += row.completion
+            sums.generation_time += row.elapsed - row.first
+        }
+    }
+    if row.time > sums.last { sums.last = row.time }
+}
+
+priv struct Groups {
+    values: Map<(str, str), Totals> = Map.new()
+}
+
+priv struct Group {
+    name: str
+    detail: str
+    totals: Totals
+}
+
+priv fn collect(mut groups: Groups, name: str, detail: str, row: Sample) {
+    let key = (name.clone(), detail.clone())
+    let values = groups.values.lookup(key) ?? Totals {}
+    observe(mut values, row)
+    groups.values.insert(move key, values)
+}
+
+priv fn attempt(mut groups: Groups, provider: str, model: str, success: bool) {
+    if provider.is_empty() { return }
+    let key = (provider.clone(), model.clone())
+    let values = groups.values.lookup(key) ?? Totals {}
+    values.requests += 1
+    if success { values.success += 1 }
+    groups.values.insert(move key, values)
+}
+
+priv fn attempts(mut groups: Groups, row: Sample, with_model: bool, providers: Vec<str>) {
+    let model = if with_model { row.model.clone() } else { "" }
+    for hop in row.hops {
+        if !provider_matches(hop.provider, providers) { continue }
+        attempt(mut groups, hop.provider, model, hop.success)
+    }
+    if !final_in_history(row) && provider_matches(row.provider, providers) {
+        attempt(mut groups, row.provider, model, row.success)
+    }
+}
+
+priv fn ranked(groups: Groups) -> Vec<Group> {
+    let result: Vec<Group> = []
+    for pair in groups.values.keys_view() {
+        let totals = groups.values.get(pair) ?? Totals {}
+        result.push(Group { name: pair.0.clone(), detail: pair.1.clone(), totals })
+    }
+    result.sort_by { a, b =>
+        let left = a.totals.total
+        let right = b.totals.total
+        if a.totals.requests > b.totals.requests { Ordering.Less }
+        else if a.totals.requests < b.totals.requests { Ordering.Greater }
+        else if left > right { Ordering.Less }
+        else if left < right { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    result
+}
+
+priv fn rounded(value: f64, factor: f64) -> str {
+    let result = std.f64.round(value * factor) / factor
+    if std.f64.is_finite(result) { std.json.encode(result) } else { "null" }
+}
+
+priv fn ratio(a: f64, b: f64, factor: f64 = 1e6) -> str {
+    if b <= 0.0 { "null" } else { rounded(a / b, factor) }
+}
+
+priv fn metrics(sum: Totals) -> str {
+    let rate = ratio(sum.success.to_f64(), sum.requests.to_f64())
+    let ttft = ratio(sum.first_sum, sum.first_count.to_f64(), 1e4)
+    let speed = ratio(sum.generated.to_f64(), sum.generation_time, 1e3)
+    let cache = ratio(sum.cached.to_f64(), sum.prompt.to_f64())
+    let out = "{\"requests\":${sum.requests},\"success\":${sum.success},\"failed\":${sum.requests - sum.success},\"success_rate\":$rate"
+    out.push(",\"prompt_tokens\":${sum.prompt},\"completion_tokens\":${sum.completion},\"cached_tokens\":${sum.cached},\"total_tokens\":${sum.total}")
+    out.push(",\"cost\":${rounded(sum.cost, 1e8)},\"avg_ttft\":$ttft,\"speed\":$speed,\"cache_hit_rate\":$cache}")
+    out
+}
+
+priv fn usage_fields(sum: Totals) -> str {
+    let cost = rounded(sum.cost, 1e8)
+    "{\"request_count\":${sum.requests},\"total_prompt_tokens\":${sum.prompt},\"total_completion_tokens\":${sum.completion},\"total_tokens\":${sum.total},\"total_cost\":$cost,\"recorded_cost\":$cost}"
+}
+
+priv fn count_rows(groups: Groups, field: str, limit: u64 = 100000) -> str {
+    let entries: Vec<str> = []
+    for row in ranked(groups) {
+        if entries.len() >= limit { break }
+        entries.push("{${zoaholic.json.quote(field)}:${zoaholic.json.quote(row.name)},\"count\":${row.totals.requests}}")
+    }
+    zoaholic.json.array(entries)
+}
+
+priv fn activity(data: History) -> Reply {
+    let latest = Map.new<str, i64>()
+    for row in data.rows {
+        if !row.provider.is_empty() && (latest.lookup(row.provider) ?? 0) < row.time {
+            latest.insert(row.provider.clone(), row.time)
+        }
+        for hop in row.hops {
+            if (latest.lookup(hop.provider) ?? 0) < row.time { latest.insert(hop.provider.clone(), row.time) }
+        }
+    }
+    let items: Vec<zoaholic.json.Field> = []
+    for name in latest.keys_view() {
+        let time = latest.lookup(name) ?? 0
+        items.push(zoaholic.json.Field { key: name.clone(), value: "$time" })
+    }
+    ok("{\"activity\":${zoaholic.json.object(items)},\"warmed\":true}")
+}
+
+priv fn success_rows(groups: Groups, dashboard: bool) -> str {
+    let rows = ranked(groups)
+    rows.sort_by { a, b =>
+        let failed_a = a.totals.requests - a.totals.success
+        let failed_b = b.totals.requests - b.totals.success
+        let rate_a = a.totals.success.to_f64() / a.totals.requests.to_f64()
+        let rate_b = b.totals.success.to_f64() / b.totals.requests.to_f64()
+        if dashboard && failed_a > failed_b { Ordering.Less }
+        else if dashboard && failed_a < failed_b { Ordering.Greater }
+        else if rate_a == rate_b { Ordering.Equal }
+        else if (rate_a < rate_b) == dashboard { Ordering.Less }
+        else { Ordering.Greater }
+    }
+    let items: Vec<str> = []
+    for row in rows {
+        let sum = row.totals
+        let rate = ratio(sum.success.to_f64(), sum.requests.to_f64())
+        let item = "{\"provider\":${zoaholic.json.quote(row.name)},\"requests\":${sum.requests},\"total_requests\":${sum.requests},\"success\":${sum.success},\"success_rate\":$rate}"
+        if !row.detail.is_empty() { item = zoaholic.json.set(item, "model", zoaholic.json.quote(row.detail)) }
+        items.push(move item)
+    }
+    zoaholic.json.array(items)
+}
+
+priv fn general_stats(data: History, range: Window) -> Reply {
+    if range.hours > 720 { return problem(422, "hours must be between 1 and 720") }
+    let channels = Groups {}
+    let by_model = Groups {}
+    let models = Groups {}
+    let endpoints = Groups {}
+    let clients = Groups {}
+    let cost: f64 = 0.0
+    for row in data.rows {
+        if row.time < range.start || row.time > range.end { continue }
+        attempts(mut channels, row, false, [])
+        attempts(mut by_model, row, true, [])
+        collect(mut models, row.model, "", row)
+        collect(mut endpoints, row.endpoint, "", row)
+        if !row.ip.is_empty() { collect(mut clients, row.ip, "", row) }
+        cost += row.cost
+    }
+    let body = "{\"time_range\":\"Last ${range.hours} hours\",\"channel_model_success_rates\":${success_rows(by_model, false)}"
+    body.push(",\"channel_success_rates\":${success_rows(channels, false)},\"model_request_counts\":${count_rows(models, "model")}")
+    body.push(",\"endpoint_request_counts\":${count_rows(endpoints, "endpoint")},\"ip_request_counts\":${count_rows(clients, "ip")},\"total_cost\":${rounded(cost, 1e6)}}")
+    ok(move body)
+}

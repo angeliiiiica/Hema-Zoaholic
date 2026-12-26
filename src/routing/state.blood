@@ -1,0 +1,195 @@
+namespace zoaholic.routing
+
+/// Owned by the gateway event loop. All mutations finish before handing an
+/// upstream request to the transport, including all-or-nothing quota debits.
+pub struct State {
+    priv buckets: Map<str, Bucket> = Map.new()
+    priv owners: Set<str> = Set.new()
+    priv pauses: Map<str, Pause> = Map.new()
+    priv turns: Map<str, u64> = Map.new()
+    priv credits: Map<str, i64> = Map.new()
+    priv health: Map<str, i64> = Map.new()
+    priv next_gc: i64 = 0
+    priv seed: u64 = 0
+}
+
+pub fn new_state() -> State { State {} }
+
+@derive(Copy, Default, std.Json)
+priv struct Pause {
+    priv until: i64 = 0
+    priv since: i64 = 0
+    priv status: i32 = 0
+}
+
+@derive(Copy, Default, std.Json)
+priv struct Event {
+    priv time: i64 = 0
+    priv amount: f64 = 0.0
+}
+
+@derive(Default, std.Json)
+priv struct Bucket {
+    priv owner: str = ""
+    priv status: str = ""
+    priv period: i64 = 0
+    priv fixed: bool = false
+    priv start: i64 = 0
+    priv total: f64 = 0.0
+    priv history: Vec<Event> = []
+    priv head: u64 = 0
+    priv distinct: Map<str, i64> = Map.new()
+}
+
+@derive(Default, std.Json)
+priv struct Snapshot {
+    priv version: i64 = 1
+    priv buckets: Map<str, Bucket> = Map.new()
+    priv pauses: Map<str, Pause> = Map.new()
+}
+
+priv fn fingerprint(value: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(value))
+}
+
+priv fn key_reference(pool: str, key: str) -> str {
+    if key.is_empty() { return "" }
+    fingerprint("upstream:${pool.len()}:$pool:$key")
+}
+
+priv fn pool_owner(reference: str) -> str { "@pool:$reference" }
+
+priv fn pool_owners(mut owners: Set<str>, pool: str, api: str) {
+    let entries = single_or_array(api)
+    if is_array(api) && entries.contains(r#""*""#) { return }
+    for item in entries {
+        let raw = credential_value(item)
+        let key = raw.strip_prefix("!") ?? raw.clone()
+        if !key.is_empty() && key != "*" { let _ = owners.insert(pool_owner(key_reference(pool, key))) }
+    }
+}
+
+/// Disabled credentials still own their counters. Inspect the declared
+/// pools, including disabled providers, without making them routable.
+/// Only stable caller IDs and credential fingerprints remain in memory.
+priv fn configured_owners(config: str) -> Option<Set<str>> {
+    let tree = forest(config)
+    if !tree.error.is_empty() { return .None }
+    let owners: Set<str> = Set.new()
+    let _ = owners.insert("@global")
+    for key in tree.keys { let _ = owners.insert(key.id.clone()) }
+    for raw in zoaholic.json.items(zoaholic.json.get(config, "providers")) {
+        let name = zoaholic.json.text(raw, "provider").trim()
+        let parent = zoaholic.json.get(raw, "api")
+        pool_owners(mut owners, name, parent)
+        let children = zoaholic.json.items(zoaholic.json.get(raw, "sub_channels"))
+        let siblings: Set<str> = Set.new()
+        for i in 0..children.len() {
+            let sub = subchannel_name(name, children[i], i, mut siblings)
+            let api = zoaholic.json.get(children[i], "api")
+            if !sub.is_empty() && !shares_credentials(parent, api) { pool_owners(mut owners, sub, api) }
+        }
+    }
+    .Some(owners)
+}
+
+priv fn owns(state: State, owner: str) -> bool {
+    // new_state() has no configuration attached. A configured owner set
+    // always includes @global, even on a fresh database.
+    state.owners.len() == 0 || state.owners.contains(owner)
+}
+
+priv fn live_reference(state: State, reference: str) -> bool {
+    reference.is_empty() || owns(state, pool_owner(reference))
+}
+
+priv fn in_cooldown(state: State, id: str, now_ms: i64) -> bool {
+    if id.is_empty() { return false }
+    if state.pauses.lookup(id) is .Some(entry) { return entry.until < 0 || entry.until > now_ms }
+    false
+}
+
+priv fn expired(entry: Bucket, now_ms: i64) -> bool {
+    if entry.period <= 0 { return false }
+    if entry.fixed { return now_ms - entry.start >= entry.period }
+    if !entry.history.is_empty() && now_ms - entry.history[entry.history.len() - 1].time < entry.period { return false }
+    for id in entry.distinct.keys_view() {
+        if now_ms - (entry.distinct.lookup(id) ?? 0) < entry.period { return false }
+    }
+    true
+}
+
+priv fn collect(mut state: State, now_ms: i64) {
+    if now_ms < state.next_gc { return }
+    state.next_gc = now_ms + 60_000
+    let stale: Vec<str> = []
+    for id in state.buckets.keys_view() {
+        if state.buckets.get_view(id) is .Some(entry) && expired(entry, now_ms) {
+            stale.push(id.clone())
+        }
+    }
+    for id in stale { let _ = state.buckets.remove(id) }
+    stale.clear()
+    for id in state.pauses.keys_view() {
+        if !in_cooldown(state, id, now_ms) { stale.push(id.clone()) }
+    }
+    for id in stale { let _ = state.pauses.remove(id) }
+}
+
+/// Persist only durable counters and automatic disablement. The index uses
+/// stable key IDs and one-way credential references, never raw tokens.
+pub fn save_state(state: State) -> str {
+    let saved = Snapshot { pauses: state.pauses.clone() }
+    for id in state.buckets.keys_view() {
+        if state.buckets.get_view(id) is .Some(entry) && (entry.fixed || entry.period == 0) {
+            saved.buckets.insert(id.clone(), entry.to_owned())
+        }
+    }
+    std.json.encode(saved)
+}
+
+pub fn load_state(config: str, data: str, now_ms: i64) -> State {
+    let .Some(owners) = configured_owners(config) else { return new_state() }
+    let state = State { owners }
+    let saved = std.json.decode<Snapshot>(data) ?? return state
+    if saved.version != 1 { return state }
+    for id in saved.pauses.keys_view() {
+        let .Some(pause) = saved.pauses.lookup(id) else { continue }
+        // Version 1 uses the same map for temporary model cooldowns and
+        // credential pauses. Only credentials can be disabled permanently.
+        if pause.until < 0 && !live_reference(state, id) { continue }
+        state.pauses.insert(id.clone(), pause)
+    }
+    for id in saved.buckets.keys_view() {
+        if saved.buckets.lookup(id) is .Some(entry) {
+            if !owns(state, entry.owner) { continue }
+            if entry.start < 0 || entry.start > now_ms || entry.period < 0 || !entry.total.is_finite() ||
+                entry.total < 0.0 || !entry.history.is_empty() || entry.head != 0 { continue }
+            if !expired(entry, now_ms) { state.buckets.insert(id.clone(), entry) }
+        }
+    }
+    collect(mut state, now_ms)
+    state
+}
+
+/// Reconcile a hot reload in place. Retain live sliding windows and stable
+/// caller identities across credential rotation. Deleted identities and
+/// removed upstream credentials must not regain their old counters later.
+pub fn reconcile(mut state: State, config: str) {
+    let .Some(owners) = configured_owners(config) else { return }
+    state.owners = owners
+    let stale: Vec<str> = []
+    for id in state.buckets.keys_view() {
+        let .Some(entry) = state.buckets.get_view(id) else { continue }
+        if !owns(state, entry.owner) { stale.push(id.clone()) }
+    }
+    for id in stale { let _ = state.buckets.remove(id) }
+    stale.clear()
+    for id in state.pauses.keys_view() {
+        if !owns(state, pool_owner(id)) { stale.push(id.clone()) }
+    }
+    for id in stale { let _ = state.pauses.remove(id) }
+    state.turns = Map.new()
+    state.credits = Map.new()
+    state.health = Map.new()
+}

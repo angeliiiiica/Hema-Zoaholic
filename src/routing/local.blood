@@ -1,0 +1,255 @@
+namespace zoaholic.routing
+
+/// The legacy configuration uses a gateway token before a slash to refer
+/// to another key. Keep this index request-scoped. It must never reach a
+/// transport, status report, persistent snapshot, log entry or diagnostic.
+priv struct LocalKeys {
+    priv tokens: Set<str> = Set.new()
+    priv prefixes: Vec<str> = []
+    priv slots: Map<str, u64> = Map.new()
+}
+
+priv fn named_key(value: str) -> bool {
+    value.starts_with("sk-") || value.starts_with("zk-")
+}
+
+priv fn local_keys(config: str) -> LocalKeys {
+    let rows = zoaholic.json.items(zoaholic.json.get(config, "api_keys"))
+    let result = LocalKeys {}
+    for i in 0..rows.len() {
+        let token = zoaholic.json.text(rows[i], "api").trim()
+        if token.is_empty() { continue }
+        let _ = result.tokens.insert(token.clone())
+        if token.ends_with("*") {
+            result.prefixes.push(token[0..token.len() - 1].clone())
+        } else if named_key(token) && !token.contains("/") {
+            result.slots.insert(token.clone(), i)
+        }
+    }
+    result
+}
+
+priv fn local_token(keys: LocalKeys, value: str) -> bool {
+    if value.is_empty() { return false }
+    if keys.tokens.contains(value) { return true }
+    for prefix in keys.prefixes {
+        if value.starts_with(prefix) && value.len() > prefix.len() { return true }
+    }
+    false
+}
+
+priv fn private_identifier(keys: LocalKeys, value: str) -> bool {
+    if local_token(keys, value) { return true }
+    let name = value.clone()
+    if value.contains("%") {
+        name = ""
+        std.enc.push_percent_decode_lossy(mut name, value)
+        if local_token(keys, name) { return true }
+    }
+    if name.starts_with("<") && name.ends_with(">") {
+        name = name[1..name.len() - 1].clone()
+        if local_token(keys, name) { return true }
+    }
+    if name.contains("/") {
+        for component in name.split("/") {
+            if named_key(component) && local_token(keys, component) { return true }
+        }
+    }
+    false
+}
+
+priv fn credential_field(keys: LocalKeys, text: str) -> bool {
+    if local_token(keys, text) { return true }
+    if (try text.split_once(" ")).ok() is .Some(auth) && local_token(keys, auth.after) { return true }
+    if (try text.split_once(":")).ok() is .Some(label) && local_token(keys, label.after) { return true }
+    // Cover Bearer headers, labelled keys, org:key, static:token, Azure
+    // resource:key, AWS key pairs and URL query/userinfo values.
+    let start: u64 = 0
+    for pos in 0..text.len() {
+        let b = text.byte(pos)
+        if b == ' ' || b == ':' || b == ',' || b == ';' || b == '&' || b == '?' || b == '/' || b == '@' || b == '=' {
+            if pos > start && local_token(keys, text[start..pos]) { return true }
+            start = pos + 1
+        }
+    }
+    start > 0 && start < text.len() && local_token(keys, text[start..text.len()])
+}
+
+priv fn credential_url(keys: LocalKeys, url: str) -> bool {
+    if credential_field(keys, url) { return true }
+    if !url.contains("%") { return false }
+    let decoded = ""
+    std.enc.push_percent_decode_lossy(mut decoded, url)
+    credential_field(keys, decoded)
+}
+
+priv fn safe_provider(keys: LocalKeys, provider: str) -> bool {
+    if !is_object(provider) { return false }
+    if keys.tokens.is_empty() { return true }
+    let prefs = zoaholic.json.get(provider, "preferences")
+    for field in ["provider", "model_prefix", "account_id", "cf_account_id", "project_id", "project", "location", "aws_region"] {
+        if private_identifier(keys, zoaholic.json.text(provider, field).trim()) ||
+            private_identifier(keys, zoaholic.json.text(prefs, field).trim()) { return false }
+    }
+    for field in ["api", "aws_access_key", "aws_secret_key", "aws_session_token"] {
+        for entry in single_or_array(zoaholic.json.get(provider, field)) {
+            if is_object(entry) {
+                for pair in zoaholic.json.fields(entry) {
+                    let key = pair.key.strip_prefix("!") ?? pair.key.clone()
+                    if local_token(keys, pair.key.trim()) || credential_field(keys, key.trim()) { return false }
+                }
+            } else {
+                let raw = if entry.starts_with("\"") { zoaholic.json.unquote(entry).trim() } else { entry.clone() }
+                let key = raw.strip_prefix("!") ?? raw.clone()
+                if local_token(keys, raw) || credential_field(keys, key.trim()) { return false }
+            }
+        }
+    }
+    for entry in single_or_array(zoaholic.json.get(provider, "model")) {
+        if is_object(entry) {
+            for pair in zoaholic.json.fields(entry) {
+                if private_identifier(keys, pair.key.trim()) || private_identifier(keys, zoaholic.json.unquote(pair.value).trim()) {
+                    return false
+                }
+            }
+        } else if private_identifier(keys, zoaholic.json.unquote(entry).trim()) { return false }
+    }
+    for field in zoaholic.json.fields(zoaholic.json.get(prefs, "headers")) {
+        if credential_field(keys, header_value(field.value)) { return false }
+    }
+    !credential_url(keys, zoaholic.json.text(provider, "base_url")) &&
+        !credential_url(keys, zoaholic.json.text(prefs, "proxy"))
+}
+
+/// Apply the same credential boundary to admin probes, including transient
+/// unsaved provider settings. An engine name is not required for this check.
+pub fn upstream_allowed(config: str, provider: str) -> bool {
+    safe_provider(local_keys(config), provider)
+}
+
+priv fn scoped_model(level: Policy, model: str) -> bool {
+    if level.models.contains("all") { return true }
+    if level.delegate.is_empty() { return level.models.contains(model) }
+    level.models.contains("${level.delegate}/*") || level.models.contains("${level.delegate}/$model")
+}
+
+priv fn local_targets(keys: LocalKeys, access: Access) -> Vec<u64> {
+    if access.status != 200 || !access.byok.is_empty() || access.chain.is_empty() || keys.slots.len() == 0 {
+        return []
+    }
+    let slots: Vec<u64> = []
+    let policy = access.chain[access.chain.len() - 1]
+    for rule in policy.models {
+        let parts = rule.split_once("/") ?? continue
+        if parts.after.is_empty() { continue }
+        let .Some(slot) = keys.slots.lookup(parts.before) else { continue }
+        if !slots.contains(slot) { slots.push(slot) }
+        if slots.len() == MAX_LOCAL_LINKS { break }
+    }
+    slots
+}
+
+priv const MAX_LOCAL_LINKS: u64 = 64
+priv const MAX_LOCAL_DEPTH: u64 = 8
+
+priv struct LocalPath {
+    priv access: Access
+    priv depth: u64
+}
+
+/// A link is a policy intersection, never a second HTTP call. Every outer
+/// ancestor must grant this exact reference. A delegated admin contributes
+/// its restrictions and quotas only, never its identity or role.
+priv fn follow_key(tree: Forest, slot: u64, config: str, access: Access) -> Option<Access> {
+    let key = tree.keys[slot]
+    if key.token.ends_with("*") { return .None }
+    for level in access.chain {
+        if level.id == key.id || level.blocked.contains(key.token) { return .None }
+        if level.delegate.is_empty() && !level.models.contains("all") {
+            let allowed = for rule in level.models {
+                if rule.starts_with("${key.token}/") { break true }
+            } else { false }
+            if !allowed { return .None }
+        }
+    }
+    let target = resolve_access(tree, slot, config, access.client_ip, "")
+    if target.status != 200 || target.chain.is_empty() { return .None }
+    let combined = access.clone()
+    for i in 0..combined.chain.len() {
+        if combined.chain[i].delegate.is_empty() { combined.chain[i].delegate = key.token.clone() }
+        for inner in target.chain {
+            if !overlap(combined.chain[i].groups, inner.groups) { return .None }
+        }
+    }
+    for inner in target.chain { combined.chain.push(inner.clone()) }
+    .Some(combined)
+}
+
+priv fn delegated_scopes(config: str, keys: LocalKeys, access: Access) -> Vec<LocalPath> {
+    let initial = local_targets(keys, access)
+    if initial.is_empty() { return [] }
+    let tree = forest(config)
+    if !tree.error.is_empty() { return [] }
+    let paths: Vec<LocalPath> = []
+    let cursor: u64 = 0
+    let remaining = MAX_LOCAL_LINKS
+    let links = initial
+    let depth: u64 = 1
+    let current = access.clone()
+    loop {
+        for slot in links {
+            if remaining == 0 { return paths }
+            remaining -= 1
+            if follow_key(tree, slot, config, current) is .Some(next) {
+                paths.push(LocalPath { access: next, depth })
+            }
+        }
+        if cursor >= paths.len() { break }
+        depth = paths[cursor].depth + 1
+        if depth > MAX_LOCAL_DEPTH { break }
+        current = paths[cursor].access.clone()
+        links = local_targets(keys, current)
+        cursor += 1
+    }
+    paths
+}
+
+priv fn all_visible_names(config: str, inv: Inventory, access: Access) -> Vec<str> {
+    let names = visible_names(inv, access)
+    for path in delegated_scopes(config, inv.local, access) {
+        for name in visible_names(inv, path.access) { names.push(name.clone()) }
+    }
+    names
+}
+
+/// Check the final request too. Resolved access tokens and caller-supplied
+/// BYOK credentials need not have appeared in the provider configuration.
+priv fn outbound_allowed(keys: LocalKeys, route: Route) -> bool {
+    if private_identifier(keys, route.provider) || private_identifier(keys, route.model) || private_identifier(keys, route.project) ||
+       credential_field(keys, route.aws_userpwd) || credential_url(keys, route.proxy) { return false }
+    for field in zoaholic.json.fields(route.headers) {
+        let name = lower(field.key)
+        if name == "content-type" || name == "accept" || name == "anthropic-version" { continue }
+        let value = zoaholic.json.unquote(field.value)
+        if credential_field(keys, value) { return false }
+    }
+    true
+}
+
+/// Only billing rules follow a delegated route into accounting. Keep the
+/// original identity, role, ancestry and request-level permissions intact.
+pub fn billing_access(plan: Plan, move access: Access) -> Access {
+    if plan.status == 200 { access.delegated_limits = plan.delegated_limits.clone() }
+    access
+}
+
+priv fn extra_limits(access: Access, limits: Vec<Limit>) -> Vec<Limit> {
+    let known: Set<str> = Set.new()
+    let _ = known.insert("@global")
+    for level in access.chain { let _ = known.insert(level.id.clone()) }
+    let out: Vec<Limit> = []
+    for limit in limits {
+        if !known.contains(limit.owner) { out.push(limit.clone()) }
+    }
+    out
+}

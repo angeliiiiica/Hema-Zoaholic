@@ -1,0 +1,301 @@
+namespace zoaholic.routing
+
+/// State for one nonblocking media generation. Each poll is a separate GET
+/// within the original deadline, never a new generation or API key attempt.
+pub struct Media {
+    pub url: str = ""
+    pub next_ms: i64 = 0
+    pub deadline: i64 = 0
+    pub accepted: bool = false
+    pub progress: str = ""
+    priv result_url: str = ""
+    priv fetching: bool = false
+    priv format: str = ""
+    priv prompt: str = ""
+    priv id: str = ""
+    priv started: i64 = 0
+}
+
+pub fn new_media() -> Media { Media {} }
+
+pub struct MediaReply {
+    pub status: i32 = 502
+    pub body: str = ""
+}
+
+priv const GROK_MEDIA_BASE: str = "https://api.x.ai/v1"
+
+priv fn grok_media(engine: str, model: str) -> bool {
+    engine == "grok" && lower(model).starts_with("grok-imagine")
+}
+
+priv fn grok_video(route: Route) -> bool {
+    grok_media(route.engine, route.model) && lower(route.model).contains("video")
+}
+
+pub fn media_route(route: Route) -> bool {
+    route.dialect == "chat" && (route.engine == "openai-image" || route.engine == "fal" ||
+        grok_media(route.engine, route.model))
+}
+
+priv fn queued(ch: Channel, model: str) -> bool {
+    let mode = lower(zoaholic.json.text(ch.prefs, "fal_mode"))
+    if mode == "queue" { return true }
+    if mode == "sync" { return false }
+    let value = lower(model)
+    for keyword in ["video", "3d", "tts", "speech", "audio", "seedance", "wan"] {
+        if value.contains(keyword) { return true }
+    }
+    false
+}
+
+priv fn fal_url(ch: Channel, root: str, model: str) -> str {
+    if root.contains("?") || root.contains("#") { return "" }
+    let base = root.clone()
+    if queued(ch, model) && root == "https://fal.run" { base = "https://queue.fal.run" }
+    let endpoint = model.strip_prefix("/") ?? model.clone()
+    for segment in endpoint.split("/") {
+        if !safe_id(segment) || segment == "." || segment == ".." { return "" }
+        base.push("/$segment")
+    }
+    base
+}
+
+priv fn safe_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 256 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' && c != '.' { return false }
+    }
+    id != "." && id != ".."
+}
+
+priv fn prompt_and_images(body: str) -> (str, Vec<str>) {
+    let messages = zoaholic.json.items(zoaholic.json.get(body, "messages"))
+    let images: Vec<str> = []
+    for offset in 0..messages.len() {
+        let row = messages[messages.len() - 1 - offset]
+        if zoaholic.json.text(row, "role") != "user" { continue }
+        let raw = zoaholic.json.get(row, "content")
+        if raw.starts_with("\"") { return (zoaholic.json.unquote(raw).trim(), images) }
+        let parts: Vec<str> = []
+        for part in zoaholic.json.items(raw) {
+            let kind = zoaholic.json.text(part, "type")
+            if kind == "text" || kind == "input_text" {
+                let text = zoaholic.json.text(part, "text")
+                if !text.is_empty() { parts.push(text) }
+            } else if kind == "image_url" || kind == "input_image" {
+                let image = zoaholic.json.get(part, "image_url")
+                let url = if is_object(image) { zoaholic.json.text(image, "url") } else { zoaholic.json.unquote(image) }
+                if !url.is_empty() { images.push(url) }
+            }
+        }
+        return (std.text.join(parts, "\n").trim(), images)
+    }
+    ("", images)
+}
+
+priv fn media_body(route: Route, body: str) -> str {
+    let (prompt, images) = prompt_and_images(body)
+    let video = grok_video(route)
+    let structured = route.engine != "fal"
+    let chat: Vec<str> = [
+        "model", "messages", "stream", "tools", "tool_choice", "temperature", "top_p", "top_k",
+        "min_p", "max_tokens", "max_completion_tokens", "presence_penalty", "frequency_penalty",
+        "n", "user", "response_format", "stream_options", "include_usage", "logprobs", "top_logprobs",
+        "thinking", "chat_template_kwargs", "prompt", "parallel_tool_calls",
+    ]
+    let allowed: Vec<str> = if video { ["duration", "aspect_ratio", "resolution", "image_url", "n"] }
+        else if route.engine == "grok" { ["n", "size", "aspect_ratio", "resolution", "output_format", "quality"] }
+        else { ["quality", "size", "output_format", "output_compression", "background", "moderation", "n", "style"] }
+    let entries: Vec<zoaholic.json.Field> = []
+    for field in move zoaholic.json.fields(body) {
+        if field.value == "null" { continue }
+        if (structured && allowed.contains(field.key)) || (!structured && !chat.contains(field.key)) {
+            entries.push(move field)
+        }
+    }
+    let out = zoaholic.json.object(entries)
+    let text = if prompt.is_empty() && video { "Generate a video" }
+               else if prompt.is_empty() && structured { "Generate an image" } else { prompt }
+    out = zoaholic.json.set(out, "prompt", zoaholic.json.quote(text))
+    if structured {
+        out = zoaholic.json.set(out, "model", zoaholic.json.quote(route.model))
+        if video {
+            if !images.is_empty() && absent(zoaholic.json.get(out, "image_url")) {
+                out = zoaholic.json.set(out, "image_url", zoaholic.json.quote(images[0]))
+            }
+        } else if !images.is_empty() {
+            let objects: Vec<str> = []
+            for image in images { objects.push(zoaholic.json.set("{}", "image_url", zoaholic.json.quote(image))) }
+            out = zoaholic.json.set(out, "images", zoaholic.json.array(objects))
+        }
+    } else if images.len() == 1 {
+        out = zoaholic.json.set(out, "image_url", zoaholic.json.quote(images[0]))
+    } else if !images.is_empty() {
+        out = zoaholic.json.set(out, "image_urls", std.json.encode(images))
+    }
+    out
+}
+
+pub fn media_start(mut media: Media, route: Route, payload: str, now_ms: i64, timeout: i64, id: str) -> str {
+    media = Media {
+        format: lower(zoaholic.json.text(payload, "output_format")),
+        prompt: zoaholic.json.text(payload, "prompt"), id: id.clone(), started: now_ms,
+        deadline: now_ms + std.num.clamp(timeout, 1, 86_400_000),
+    }
+    if grok_video(route) { media.deadline = std.num.min(media.deadline, now_ms + 480_000) }
+    if (route.engine == "openai-image" || route.engine == "grok") && !route.fixed_url &&
+       is_array(zoaholic.json.get(payload, "images")) {
+        return route.url.replace("/images/generations", "/images/edits")
+    }
+    route.url.clone()
+}
+
+priv fn link_url(value: str) -> str {
+    if (!value.starts_with("https://") && !value.starts_with("http://")) || !safe_text(value) { return "" }
+    value.replace(" ", "%20").replace("(", "%28").replace(")", "%29").replace("<", "%3C").replace(">", "%3E")
+}
+
+priv fn fal_content(data: str, prompt: str) -> str {
+    let result = zoaholic.json.get(data, "result")
+    let raw = if is_object(result) { result } else { data.clone() }
+    let parts: Vec<str> = []
+    for image in single_or_array(zoaholic.json.get(raw, "images")) {
+        let url = link_url(zoaholic.json.text(image, "url"))
+        if !url.is_empty() { parts.push("![image]($url)") }
+    }
+    for kind in ["video", "audio", "model_glb", "image"] {
+        let url = link_url(zoaholic.json.text(zoaholic.json.get(raw, kind), "url"))
+        if url.is_empty() { continue }
+        let description = match kind {
+            "video" => "[🎬 视频]",
+            "audio" => "[🔊 音频]",
+            "model_glb" => "[🧊 3D模型]",
+            _ => "![image]",
+        }
+        parts.push("$description($url)")
+    }
+    let seed = zoaholic.json.get(raw, "seed")
+    if !absent(seed) && !parts.is_empty() && seed.len() <= 32 { parts.push("*seed: $seed*") }
+    let revised = zoaholic.json.text(raw, "prompt")
+    if !revised.is_empty() && revised != prompt { parts.push("*Revised prompt: $revised*") }
+    if parts.is_empty() {
+        let text = zoaholic.json.text(raw, "output")
+        if text.is_empty() { return "" }
+        parts.push(text)
+    }
+    zoaholic.json.quote(std.text.join(parts, "\n\n"))
+}
+
+priv fn image_content(data: str, format: str) -> str {
+    let values: Vec<str> = []
+    let mime = if format == "webp" { "image/webp" } else if format == "jpeg" || format == "jpg" { "image/jpeg" }
+               else { "image/png" }
+    for item in zoaholic.json.items(zoaholic.json.get(data, "data")) {
+        let encoded = zoaholic.json.text(item, "b64_json")
+        let url = if encoded.is_empty() { link_url(zoaholic.json.text(item, "url")) }
+                  else { "data:$mime;base64,$encoded" }
+        if !url.is_empty() {
+            let value = zoaholic.json.quote(url)
+            values.push("{\"type\":\"image_url\",\"image_url\":{\"url\":$value}}")
+        }
+        let revised = zoaholic.json.text(item, "revised_prompt")
+        if !revised.is_empty() {
+            let text = zoaholic.json.quote("*Revised prompt: $revised*")
+            values.push("{\"type\":\"text\",\"text\":$text}")
+        }
+    }
+    if values.is_empty() { return "" }
+    zoaholic.json.array(values)
+}
+
+/// A server may return tracking URLs, but following those would hand a
+/// credential to a second destination. Derive all URLs from the original
+/// configured endpoint and a single validated request ID instead.
+priv fn queue_result_url(route: Route, id: str) -> str {
+    if !safe_id(id) || route.url.contains("?") || route.url.contains("#") { return "" }
+    let root = route.url.clone()
+    if route.url.starts_with("https://queue.fal.run/") {
+        let endpoint = route.url.strip_prefix("https://queue.fal.run/") ?? return ""
+        let parts = endpoint.split("/")
+        if parts.len() >= 2 { root = "https://queue.fal.run/${parts[0]}/${parts[1]}" }
+    }
+    "$root/requests/$id"
+}
+
+priv fn grok_task_url(url: str, id: str) -> str {
+    if !safe_id(id) { return "" }
+    let path = url.clone()
+    let query = ""
+    if (try url.split_once("?")).ok() is .Some(parts) {
+        path = parts.before.clone()
+        query = "?${parts.after}"
+    }
+    let root = path.strip_suffix("/videos/generations") ?? return ""
+    "$root/videos/$id$query"
+}
+
+priv fn video_status(mut media: Media, route: Route, data: str, now_ms: i64) -> i32 {
+    if !media.accepted {
+        media.accepted = true
+        media.url = grok_task_url(route.url, zoaholic.json.text(data, "request_id"))
+        if media.url.is_empty() { return 502 }
+        media.progress = "submitted"
+    } else {
+        let status = lower(zoaholic.json.text(data, "status"))
+        match status {
+            "done" | "completed" | "succeeded" | "success" => return 200,
+            "pending" | "queued" | "in_progress" | "processing" | "running" => media.progress = "processing",
+            _ => return 502,
+        }
+    }
+    media.next_ms = now_ms + 4000
+    202
+}
+
+pub fn media_response(mut media: Media, route: Route, data: str, now_ms: i64) -> MediaReply {
+    if now_ms >= media.deadline { return MediaReply { status: 504 } }
+    if !is_object(data.trim()) || !zoaholic.json.valid(data) { return MediaReply {} }
+    media.progress = ""
+    if route.queued && !media.accepted {
+        media.accepted = true
+        let id = zoaholic.json.text(data, "request_id")
+        media.result_url = queue_result_url(route, id)
+        if media.result_url.is_empty() { return MediaReply {} }
+        media.url = "${media.result_url}/status?logs=1"
+        media.next_ms = now_ms
+        media.progress = "submitted"
+        return MediaReply { status: 202 }
+    }
+    if route.queued && !media.fetching {
+        let status = zoaholic.json.text(data, "status")
+        if status == "COMPLETED" {
+            if !absent(zoaholic.json.get(data, "error")) { return MediaReply {} }
+            media.fetching = true
+            media.url = media.result_url.clone()
+            media.next_ms = now_ms
+        } else if status == "IN_QUEUE" || status == "IN_PROGRESS" {
+            media.next_ms = now_ms + 3_000
+            media.progress = if status == "IN_QUEUE" { "queued" } else { "processing" }
+        } else { return MediaReply {} }
+        return MediaReply { status: 202 }
+    }
+    let content = ""
+    if grok_video(route) {
+        let status = video_status(mut media, route, data, now_ms)
+        if status != 200 { return MediaReply { status } }
+        let url = link_url(zoaholic.json.text(zoaholic.json.get(data, "video"), "url"))
+        if url.is_empty() { return MediaReply {} }
+        content = zoaholic.json.quote("[下载视频]($url)")
+    } else if route.engine == "fal" { content = fal_content(data, media.prompt) }
+    else { content = image_content(data, media.format) }
+    if content.is_empty() { return MediaReply {} }
+    let model = zoaholic.json.quote(route.model)
+    let id = zoaholic.json.quote("chatcmpl-${media.id}")
+    let choice = "{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$content},\"finish_reason\":\"stop\"}"
+    let usage = zoaholic.json.get(data, "usage")
+    let metrics = if is_object(usage) { usage } else { "null" }
+    let body = "{\"id\":$id,\"object\":\"chat.completion\",\"created\":${media.started / 1000},\"model\":$model,\"choices\":[$choice],\"usage\":$metrics}"
+    MediaReply { status: 200, body }
+}

@@ -1,0 +1,138 @@
+namespace zoaholic.admin
+
+priv fn sample_client(engine: str) -> zoaholic.oauth.Client {
+    zoaholic.oauth.Client {
+        engine: engine.clone(), client_id: "sample client+id", secret: "fixture-secret",
+        redirect_uri: "http://127.0.0.1:8300/done"
+    }
+}
+
+test "only supported clients with HTTPS or loopback redirects enable browser sign-in" {
+    let clients: Vec<zoaholic.oauth.Client> = []
+    for url in ["", "file:///tmp", "http://callback.invalid", "https://@callback.invalid/", "https://example.invalid/?x",
+                "https://example.invalid/#", "http://127.0.0.1.invalid", "http://[::2]/", "http://localhost:0", "https://"] {
+        clients.push(zoaholic.oauth.Client { redirect_uri: url.clone(), ..sample_client("codex") })
+    }
+    clients.push(sample_client("openai"))
+    assert browser_engines(clients).is_empty()
+    for url in ["https://callback.invalid/cb", "http://127.0.0.1:9876/done", "http://localhost/done", "http://[::1]:9800"] {
+        assert trusted_redirect(url)
+    }
+    clients.push(sample_client("codex"))
+    let request = Request { path: "/v1/system/version", ..blank_request() }
+    let result = system_route(request, clients)
+    let caps = zoaholic.json.get(result.body, "capabilities")
+    assert zoaholic.json.flag(caps, "oauth_browser", false)
+    assert zoaholic.json.get(caps, "oauth_browser_engines") == r#"["codex"]"#
+    assert !result.body.contains("fixture")
+    assert !result.body.contains("127.0.0.1")
+}
+
+test "all configured issuers use single-use PKCE, trusted endpoints and a separate credential store" {
+    provide { zoaholic.security.Crypto } {
+        let flows = new_flows()
+        for engine in ["claude-code", "gemini-cli", "antigravity", "grok", "codex"] {
+            let client = sample_client(engine)
+            let clients: Vec<zoaholic.oauth.Client> = [client.clone()]
+            let query = zoaholic.json.set(r#"{"provider":"pending","origin":"https://discard.invalid"}"#, "type", zoaholic.json.quote(engine))
+            let initial = Request { query, token: "session-one", now: 100, ..blank_request() }
+            let start = begin_authorization(initial, mut flows, clients)
+            assert start.status == 200
+            assert !start.body.contains("session-one")
+            assert !start.body.contains("fixture-secret")
+            assert !start.body.contains("discard.invalid")
+            assert !start.body.contains("code_verifier")
+            let state = zoaholic.json.text(start.body, "state")
+            let url = zoaholic.json.text(start.body, "auth_url")
+            assert state.len() == 43
+            assert url.starts_with(authorization_endpoint(engine))
+            assert url.contains("code_challenge_method=S256")
+            assert url.contains("state=$state")
+            let body = zoaholic.json.set(r#"{"provider":"pending","code":"opaque+code/&"}"#, "state", zoaholic.json.quote(state))
+            let req = Request { method: "POST", body, token: "session-one", now: 120, ..blank_request() }
+            let result = finish_authorization(req, mut flows, clients)
+            assert result.status == 200
+            assert result.body == "{}"
+            assert finish_authorization(req, mut flows, clients).status == 400
+            let .Some(job) = result.exchange else { assert false; return }
+            assert job.url == zoaholic.oauth.issuer(engine)
+            assert job.provider == "pending"
+            let verifier = ""
+            if engine == "claude-code" {
+                assert zoaholic.json.text(job.payload, "state") == state
+                assert zoaholic.json.text(job.payload, "code") == "opaque+code/&"
+                verifier = zoaholic.json.text(job.payload, "code_verifier")
+            } else {
+                assert job.headers.contains("x-www-form-urlencoded")
+                assert job.payload.contains("code=opaque%2Bcode%2F%26")
+                let parts = std.text.split(job.payload, "code_verifier=")
+                assert parts.len() == 2
+                verifier = parts[1].clone()
+            }
+            assert verifier.len() == 43
+            assert !start.body.contains(verifier)
+            let proof = std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad)
+            assert url.contains("code_challenge=$proof")
+            let tokens = r#"{"key_id":"untrusted","name":"untrusted","access_token":"fixture-access","refresh_token":"fixture-refresh","expires_in":1800,"provider":"untrusted","id_token":"discard"}"#
+            let saved = exchange_result(job, 200, tokens, "{}", 121, "{}")
+            assert saved.status == 200
+            assert saved.config.is_empty()
+            assert !saved.body.contains("fixture-")
+            assert !saved.body.contains("untrusted")
+            assert !saved.oauth.contains("untrusted")
+            assert !saved.oauth.contains("discard")
+            let account = zoaholic.json.get(zoaholic.json.get(saved.oauth, "pending"), job.account)
+            assert zoaholic.json.text(account, "type") == engine
+            assert zoaholic.json.text(account, "access_token") == "fixture-access"
+            assert zoaholic.json.integer(account, "expires_at", 0) == 1921
+            assert exchange_result(job, 200, tokens, "{}", 121, saved.oauth).status == 409
+        }
+        assert flows.pending.is_empty()
+    }
+}
+
+test "browser state binds the session, provider, redirect and issuer, and expires after five minutes" {
+    provide { zoaholic.security.Crypto } {
+        let flows = new_flows()
+        let clients: Vec<zoaholic.oauth.Client> = [sample_client("claude-code")]
+        let initial = Request {
+            query: r#"{"provider":"source","type":"claude-code"}"#, now: 10, token: "first",
+            config: ACCOUNT_CHANNELS, ..blank_request()
+        }
+        assert begin_authorization(initial, mut flows, []).status == 501
+        let start = begin_authorization(initial, mut flows, clients)
+        let state = zoaholic.json.text(start.body, "state")
+        let next = begin_authorization(initial, mut flows, clients)
+        let later_state = zoaholic.json.text(next.body, "state")
+        assert state != later_state
+        let body = zoaholic.json.set(r#"{"provider":"source"}"#, "state", zoaholic.json.quote(state))
+        body = zoaholic.json.set(body, "code", zoaholic.json.quote("opaque#$state"))
+        let req = Request { method: "POST", body, now: 11, token: "first", config: ACCOUNT_CHANNELS, ..blank_request() }
+        let other = Request { token: "another", ..req }
+        assert finish_authorization(other, mut flows, clients).status == 400
+        for patch in [r#"{"provider":"destination"}"#, r#"{"iss":"https://wrong.invalid"}"#,
+                      r#"{"redirect_uri":"https://wrong.invalid"}"#, r#"{"code":"opaque#wrong"}"#] {
+            let invalid = zoaholic.json.merge(body, patch)
+            let changed = Request { body: invalid, ..req }
+            assert finish_authorization(changed, mut flows, clients).status == 400
+        }
+        let result = finish_authorization(req, mut flows, clients)
+        let .Some(job) = result.exchange else { assert false; return }
+        assert zoaholic.json.text(job.payload, "code") == "opaque"
+        let response = r#"{"access_token":"fixture-private","expires_in":10}"#
+        assert exchange_result(job, 200, response, "{}", 12, "{}").status == 409
+        let failed = exchange_result(job, 400, response, ACCOUNT_CHANNELS, 12, "{}")
+        assert failed.status == 502
+        assert !failed.body.contains("fixture-private")
+        assert failed.oauth.is_empty()
+        assert exchange_result(job, 200, response, ACCOUNT_CHANNELS, 102, "{}").status == 504
+        let saved = exchange_result(job, 200, response, ACCOUNT_CHANNELS, 12, "{}")
+        assert saved.config.contains(job.account)
+        assert !saved.config.contains("fixture-private")
+        assert saved.config.contains("!primary")
+        let late = zoaholic.json.set(r#"{"provider":"source","code":"opaque"}"#, "state", zoaholic.json.quote(later_state))
+        let expired = Request { body: late, now: 310, ..req }
+        assert finish_authorization(expired, mut flows, clients).status == 400
+        assert flows.pending.is_empty()
+    }
+}

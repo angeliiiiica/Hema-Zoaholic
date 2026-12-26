@@ -1,0 +1,126 @@
+namespace zoaholic.admin
+
+priv struct Distinct {
+    seen: Set<(str, str)> = Set.new()
+    counts: Map<str, u64> = Map.new()
+}
+
+priv fn distinct_add(mut table: Distinct, key: str, value: str) {
+    if value.is_empty() || !table.seen.insert((key.clone(), value.clone())) { return }
+    let count = table.counts.lookup(key) ?? 0
+    table.counts.insert(key.clone(), count + 1)
+}
+
+priv fn analytics_header(meta: KeyMeta) -> str {
+    "{\"key_hash\":${zoaholic.json.quote(meta.hash)},\"api_key_prefix\":${zoaholic.json.quote(meta.prefix)},\"api_key_name\":${string_or_null(meta.name)},\"api_key_group\":${string_or_null(meta.group)}}"
+}
+
+priv fn key_summary(data: History, range: Window, limit: u64) -> Reply {
+    let totals = Totals {}
+    let keys = Groups {}
+    let ips = Distinct {}
+    let models = Distinct {}
+    let networks: Set<str> = Set.new()
+    for row in data.rows {
+        if row.time < range.start || row.time > range.end || row.key.is_empty() { continue }
+        observe(mut totals, row)
+        collect(mut keys, row.key, "", row)
+        distinct_add(mut ips, row.key, row.ip)
+        distinct_add(mut models, row.key, row.model)
+        if !row.ip.is_empty() { let _ = networks.insert(row.ip.clone()) }
+    }
+    let entries: Vec<str> = []
+    for group in ranked(keys) {
+        if entries.len() >= limit { break }
+        let .Some(meta) = data.meta.get_view(group.name) else { continue }
+        let sum = group.totals
+        let success = ratio(sum.success.to_f64() * 100.0, sum.requests.to_f64(), 100.0)
+        let counts = "{\"unique_ips\":${ips.counts.lookup(group.name) ?? 0},\"unique_models\":${models.counts.lookup(group.name) ?? 0},\"last_used\":\"${iso_time(sum.last)}\",\"total_requests\":${sum.requests},\"success_count\":${sum.success},\"success_rate\":$success}"
+        let info = zoaholic.json.merge(analytics_header(meta), counts)
+        entries.push(zoaholic.json.merge(info, usage_fields(sum)))
+    }
+    let summary = "{\"total_requests\":${totals.requests},\"total_cost\":${rounded(totals.cost, 1e8)},\"active_keys\":${keys.values.len()},\"active_ips\":${networks.len()}}"
+    let payload = "{\"data\":${zoaholic.json.array(entries)},\"summary\":$summary,\"limit\":$limit}"
+    ok(zoaholic.json.merge(window_fields(range), payload))
+}
+
+priv fn distribution_fields(sum: Totals) -> str {
+    "{\"request_count\":${sum.requests},\"prompt_tokens\":${sum.prompt},\"completion_tokens\":${sum.completion},\"cost\":${rounded(sum.cost, 1e8)}}"
+}
+
+priv fn analytics_detail(data: History, config: str, range: Window, hash: str, ip: str, limit: u64) -> Reply {
+    let selected = ""
+    for key in data.meta.keys_view() {
+        if data.meta.get_view(key) is .Some(meta) && meta.hash == hash {
+            selected = key.clone()
+            break
+        }
+    }
+    let .Some(meta) = data.meta.get_view(selected) else { return problem(404, "Key not found") }
+    let models = Groups {}
+    let clients = Groups {}
+    let trend = Groups {}
+    let totals = Totals {}
+    let errors: Vec<str> = []
+    for row in data.rows {
+        if row.key != selected || row.time < range.start || row.time > range.end { continue }
+        if !ip.is_empty() && row.ip != ip { continue }
+        observe(mut totals, row)
+        collect(mut models, row.model, "", row)
+        if !row.ip.is_empty() { collect(mut clients, row.ip, "", row) }
+        let bucket = iso_time(bucket_time(row.time, range.step, 0))
+        let detail = if ip.is_empty() { row.model.clone() } else { "" }
+        collect(mut trend, bucket, detail, row)
+        if !row.success && errors.len() < 10 {
+            errors.push("{\"timestamp\":\"${iso_time(row.time)}\",\"provider\":${zoaholic.json.quote(row.provider)},\"model\":${zoaholic.json.quote(row.model)},\"status_code\":${row.status}}")
+        }
+    }
+    if totals.requests == 0 { return problem(404, "API key analytics target not found in the selected time range.") }
+    let model_rows: Vec<str> = []
+    let lead: Vec<str> = []
+    for group in ranked(models) {
+        if model_rows.len() >= limit { break }
+        model_rows.push(zoaholic.json.set(distribution_fields(group.totals), "model", zoaholic.json.quote(group.name)))
+        if lead.len() < 5 { lead.push(group.name.clone()) }
+    }
+    let timeline: Vec<str> = []
+    for group in by_time(trend) {
+        if ip.is_empty() && !lead.contains(group.detail) { continue }
+        let point = zoaholic.json.set(distribution_fields(group.totals), "timestamp", zoaholic.json.quote(group.name))
+        if ip.is_empty() { point = zoaholic.json.set(point, "model", zoaholic.json.quote(group.detail)) }
+        timeline.push(move point)
+    }
+    let output = zoaholic.json.merge(window_fields(range), analytics_header(meta))
+    output = zoaholic.json.set(output, "model_distribution", zoaholic.json.array(model_rows))
+    if !ip.is_empty() {
+        output = zoaholic.json.merge(output, distribution_fields(totals))
+        output = zoaholic.json.set(output, "ip", zoaholic.json.quote(ip))
+        output = zoaholic.json.set(output, "last_used", zoaholic.json.quote(iso_time(totals.last)))
+        output = zoaholic.json.set(output, "quota_rules", "[]")
+        return ok(zoaholic.json.set(output, "trend", zoaholic.json.array(timeline)))
+    }
+    let networks: Vec<str> = []
+    for group in ranked(clients) {
+        if networks.len() >= limit { break }
+        let blocked = !zoaholic.routing.global_allowed(config, group.name)
+        let count = group.totals.requests
+        networks.push("{\"ip\":${zoaholic.json.quote(group.name)},\"request_count\":$count,\"last_used\":\"${iso_time(group.totals.last)}\",\"blocked\":$blocked}")
+    }
+    output = zoaholic.json.set(output, "ip_distribution", zoaholic.json.array(networks))
+    output = zoaholic.json.set(output, "recent_errors", zoaholic.json.array(errors))
+    output = zoaholic.json.set(output, "model_trend_models", std.json.encode(lead))
+    ok(zoaholic.json.set(output, "model_trend", zoaholic.json.array(timeline)))
+}
+
+priv fn key_stats(path: str, query: str, config: str, data: History, range: Window) -> Reply {
+    let suffix = std.text.strip_prefix(path, "/v1/stats/key_analytics/") ?? ""
+    let limit = param_int(query, "limit", 50)
+    if limit < 1 || limit > 500 { return problem(422, "Invalid analytics limit") }
+    if suffix == "summary" { return key_summary(data, range, limit.to_u64()) }
+    let by_ip = suffix.ends_with("/ip")
+    let hash = std.text.ascii_lower_str(std.text.strip_suffix(suffix, "/ip") ?? suffix.clone())
+    if hash.len() != 16 || !std.enc.is_lower_hex(hash) { return problem(404, "Key not found") }
+    let ip = if by_ip { param(query, "ip") } else { "" }
+    if by_ip && (ip.is_empty() || ip.len() > 128 || limit > 100) { return problem(422, "Invalid client filter") }
+    analytics_detail(data, config, range, hash, ip, limit.to_u64())
+}

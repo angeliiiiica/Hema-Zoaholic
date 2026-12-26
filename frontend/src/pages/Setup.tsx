@@ -6,6 +6,7 @@ interface SetupStatus {
   has_config: boolean;
   has_admin_user: boolean;
   database_enabled?: boolean;
+  config_storage?: string;
   requires_admin_key?: boolean;
   requires_existing_password?: boolean;
   blocked_reason?: string;
@@ -26,6 +27,7 @@ export default function Setup() {
   const requiresAdminKey = Boolean(status?.requires_admin_key ?? (status?.has_config && !status?.has_admin_user));
   const requiresExistingPassword = Boolean(status?.requires_existing_password ?? status?.has_admin_user);
   const databaseDisabled = status?.database_enabled === false;
+  const databaseConfig = status?.config_storage === 'database';
 
   const blockedReason = status?.blocked_reason || '';
 
@@ -147,7 +149,7 @@ export default function Setup() {
             </p>
           )}
           <fieldset disabled={loading || !status || databaseDisabled || Boolean(blockedReason)} className="space-y-4 disabled:opacity-50">
-            {status?.has_config && requiresExistingPassword && !blockedReason && (
+            {status?.has_config && requiresExistingPassword && !blockedReason && !databaseConfig && (
               <p className="rounded-xl border border-amber-500/20 bg-amber-500/10 p-4 text-sm leading-relaxed text-amber-700 dark:text-amber-300">
                 检测到已有配置文件。验证原管理员账号密码后，初始化会重建配置文件，旧文件会先自动备份到 data/config_backups/，渠道等旧配置可随后自行复制迁移。
               </p>
@@ -167,7 +169,7 @@ export default function Setup() {
                 />
               </div>
             )}
-            {requiresExistingPassword && <p className="rounded-xl bg-muted/40 p-4 text-sm leading-relaxed text-muted-foreground">管理员账号已存在，但配置缺失。请输入原管理员用户名和密码验证身份；此操作不会重设管理员密码。</p>}
+            {requiresExistingPassword && <p className="rounded-xl bg-muted/40 p-4 text-sm leading-relaxed text-muted-foreground">管理员账号已存在。请输入原管理员用户名和密码验证身份。{databaseConfig ? '系统会补建管理员 Key，保留现有渠道和偏好设置。' : '此操作不会重设管理员密码。'}</p>}
             {databaseDisabled && <p role="alert" className="rounded-xl bg-muted/40 p-4 text-sm leading-relaxed text-muted-foreground">数据库已关闭，无法持久化管理员账号。请启用数据库后完成初始化；仅设置 api.yaml 或 JWT_SECRET 不会开放 API。</p>}
             <div>
               <label htmlFor="setup-username" className="text-sm font-medium text-foreground mb-2 block">管理员用户名</label>
@@ -225,13 +227,16 @@ export default function Setup() {
               disabled={loading || !status || databaseDisabled || Boolean(blockedReason)}
               className="w-full bg-primary hover:bg-primary/90 text-primary-foreground text-sm font-semibold py-3 rounded-lg transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary mt-6 disabled:opacity-50 disabled:pointer-events-none"
             >
-              {loading ? '正在初始化...' : '初始化并进入控制台'}
+              {loading ? '正在初始化...' : '初始化并前往登录'}
             </button>
           </fieldset>
         </form>
 
         <div className="text-xs text-muted-foreground mt-4 leading-relaxed">
-          初始化会重新写出配置文件（默认 data/api.yaml），旧文件在覆盖前自动备份到 data/config_backups/。已有管理员需要验证原账号密码，已有配置但无管理员时需要配置中显式 role: admin 的 Key。恢复 Key 仅用于此次请求，不保存到浏览器存储。
+          {databaseConfig
+            ? '配置保存在数据库中。初始化后，请用管理员账号登录，在「密钥管理」中创建调用网关的 Key。'
+            : '初始化会重新写出配置文件（默认 data/api.yaml），旧文件在覆盖前自动备份到 data/config_backups/。'}
+          {requiresAdminKey && '请使用配置中显式标记为 role: admin 的 Key。恢复 Key 仅用于此次请求，不保存到浏览器存储。'}
         </div>
       </div>
     </div>

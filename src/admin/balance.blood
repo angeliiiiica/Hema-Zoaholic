@@ -1,0 +1,215 @@
+namespace zoaholic.admin
+
+priv const BALANCE_TEMPLATES: str = r#"{
+    "new-api":{"endpoint":"/api/usage/token","method":"GET","auth":"bearer","mapping":{"total":"data.totalQuota","used":"data.usedQuota","available":"data.remainQuota","value_type":"'amount'"}},
+    "openrouter":{"endpoint":"https://openrouter.ai/api/v1/credits","method":"GET","auth":"bearer","mapping":{"total":"data.total_credits","used":"data.total_usage","value_type":"'amount'"}},
+    "deepseek":{"endpoint":"https://api.deepseek.com/user/balance","method":"GET","auth":"bearer","mapping":{"available":"balance_infos.0.total_balance+balance_infos.1.total_balance","currency":"balance_infos.0.currency","value_type":"'quota'"}},
+    "kimi":{"endpoint":"https://api.moonshot.cn/v1/users/me/balance","method":"GET","auth":"bearer","mapping":{"percent":"data.available_balance","value_type":"'percent'"}},
+    "siliconflow":{"endpoint":"https://api.siliconflow.cn/v1/user/info","method":"GET","auth":"bearer","mapping":{"percent":"data.balance","value_type":"'percent'"}}
+}"#
+
+priv fn balance_origin(url: str) -> str {
+    let parts = url.split("/")
+    if parts.len() < 3 || (parts[0] != "https:" && parts[0] != "http:") || parts[2].is_empty() { return "" }
+    "${parts[0]}//${parts[2]}"
+}
+
+priv fn auto_template(url: str) -> str {
+    let origin = std.text.ascii_lower_str(balance_origin(url))
+    if !origin.starts_with("https://") || origin.contains("@") { return "" }
+    let host = std.text.strip_prefix(origin, "https://") ?? ""
+    for domain in ["openrouter.ai", "deepseek.com", "deepseek.ai", "moonshot.cn", "siliconflow.cn", "siliconcloud.cn"] {
+        if host == domain || host.ends_with(".$domain") {
+            return match domain {
+                "openrouter.ai" => "openrouter",
+                "deepseek.com" | "deepseek.ai" => "deepseek",
+                "moonshot.cn" => "kimi",
+                _ => "siliconflow",
+            }
+        }
+    }
+    ""
+}
+
+priv fn balance_request(url: str, key: str, preferences: str) -> ChannelRequest {
+    let options = zoaholic.json.get(preferences, "balance")
+    let name = zoaholic.json.text(options, "template")
+    if zoaholic.json.fields(options).is_empty() { name = auto_template(url) }
+    let preset = zoaholic.json.get(BALANCE_TEMPLATES, name)
+    let mapping = zoaholic.json.merge(zoaholic.json.get(preset, "mapping"), zoaholic.json.get(options, "mapping"))
+    let settings = zoaholic.json.set(zoaholic.json.merge(preset, options), "mapping", mapping)
+    let endpoint = zoaholic.json.text(settings, "endpoint").trim()
+    if endpoint.is_empty() { return ChannelRequest { error: "Balance endpoint is not configured" } }
+    if contains_control(endpoint) || endpoint.contains(" ") || endpoint.starts_with("//") {
+        return ChannelRequest { error: "Invalid balance endpoint", balance: settings }
+    }
+    if endpoint.starts_with("/") {
+        let origin = balance_origin(url)
+        if origin.is_empty() { return ChannelRequest { error: "Invalid provider origin", balance: settings } }
+        endpoint = "$origin$endpoint"
+    } else if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
+        if endpoint.contains("://") || url.is_empty() { return ChannelRequest { error: "Invalid balance endpoint", balance: settings } }
+        let base = trim_url(std.text.strip_suffix(url, "#") ?? url.clone())
+        endpoint = "$base/$endpoint"
+    }
+    let method = std.text.ascii_upper_str(fallback(zoaholic.json.text(settings, "method"), "GET"))
+    if method != "GET" && method != "POST" { return ChannelRequest { error: "Unsupported balance method", balance: settings } }
+    let auth = std.text.ascii_lower_str(fallback(zoaholic.json.text(settings, "auth"), "bearer"))
+    let headers = r#"{"Content-Type":"application/json"}"#
+    if (auth == "bearer" || auth == "header") && !key.is_empty() {
+        headers = zoaholic.json.set(headers, "Authorization", zoaholic.json.quote("Bearer $key"))
+    }
+    ChannelRequest { url: endpoint, headers, method, timeout: 15, balance: settings }
+}
+
+priv fn dot_path(data: str, path: str) -> str {
+    if path.is_empty() || path.len() > 2048 { return "" }
+    let current = data.clone()
+    let elements = path.split(".")
+    if elements.len() > 128 { return "" }
+    for part in elements {
+        if current.starts_with("[") {
+            let pos = std.num.parse_u64(part) ?? return ""
+            let items = zoaholic.json.items(current)
+            current = items.get(pos) ?? return ""
+        } else {
+            current = zoaholic.json.get(current, part)
+        }
+        if !present(current) { return "" }
+    }
+    current
+}
+
+priv fn numeric(raw: str) -> Option<f64> {
+    let value = if raw.starts_with("\"") { zoaholic.json.unquote(raw).trim() } else { raw.clone() }
+    let n = std.num.parse_f64(value) ?? return .None
+    if std.f64.is_finite(n) { .Some(n) } else { .None }
+}
+
+priv fn skip_ws(source: str, mut offset: u64) {
+    while offset < source.len() && std.text.is_ascii_space(source.byte(offset)) { offset += 1 }
+}
+
+/// Bounded arithmetic over literals and dot paths. There is no script engine,
+/// function lookup or access to the host environment.
+priv fn arithmetic(source: str, data: str, mut offset: u64, priority: u64, depth: u64) -> Option<f64> {
+    if depth >= 32 { return .None }
+    skip_ws(source, mut offset)
+    if offset >= source.len() { return .None }
+    let c = source.byte(offset)
+    let total: f64 = 0.0
+    if c == '(' {
+        offset += 1
+        total = arithmetic(source, data, mut offset, 0, depth + 1) ?? return .None
+        skip_ws(source, mut offset)
+        if offset >= source.len() || source.byte(offset) != ')' { return .None }
+        offset += 1
+    } else if c == '+' || c == '-' {
+        offset += 1
+        let term = arithmetic(source, data, mut offset, 3, depth + 1) ?? return .None
+        total = if c == '-' { -term } else { term }
+    } else {
+        let begin = offset
+        while offset < source.len() {
+            let b = source.byte(offset)
+            if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' { break }
+            offset += 1
+        }
+        if offset == begin { return .None }
+        let part = source[begin..offset]
+        let raw = if std.text.is_ascii_digit(c) || c == '.' { part.clone() } else { dot_path(data, part) }
+        total = numeric(raw) ?? return .None
+    }
+    while offset < source.len() {
+        skip_ws(source, mut offset)
+        if offset >= source.len() { break }
+        let op = source.byte(offset)
+        let order: u64 = if op == '+' || op == '-' { 1 } else if op == '*' || op == '/' { 2 } else { 0 }
+        if order <= priority { break }
+        offset += 1
+        let next = arithmetic(source, data, mut offset, order, depth + 1) ?? return .None
+        if op == '/' && next == 0.0 { return .None }
+        if op == '+' { total += next }
+        else if op == '-' { total -= next }
+        else if op == '*' { total *= next }
+        else { total /= next }
+        if !std.f64.is_finite(total) { return .None }
+    }
+    .Some(total)
+}
+
+priv fn mapped_value(data: str, expression: str) -> str {
+    let path = expression.trim()
+    if path.is_empty() || path.len() > 2048 { return "" }
+    if path.len() >= 2 && path.starts_with("'") && path.ends_with("'") {
+        return zoaholic.json.quote(path[1..path.len() - 1])
+    }
+    if path.starts_with("eval:") {
+        let offset: u64 = 5
+        let value = arithmetic(path, data, mut offset, 0, 0) ?? return ""
+        skip_ws(path, mut offset)
+        if offset != path.len() { return "" }
+        return std.json.encode(value)
+    }
+    if !path.contains("+") { return dot_path(data, path) }
+    let total = 0.0
+    let found = false
+    for part in path.split("+") {
+        if numeric(dot_path(data, part.trim())) is .Some(value) {
+            total += value
+            found = true
+        }
+    }
+    if !found || !std.f64.is_finite(total) { return "" }
+    std.json.encode(total)
+}
+
+priv fn as_number(data: str, mapping: str, field: str) -> Option<f64> {
+    numeric(mapped_value(data, zoaholic.json.text(mapping, field)))
+}
+
+priv fn finite_value(number: Option<f64>) -> str {
+    if number is .Some(n) && std.f64.is_finite(n) { return std.json.encode(n) }
+    "null"
+}
+
+priv fn balance_result(request: ChannelRequest, status: i32, response: str) -> Reply {
+    if status < 200 || status >= 300 {
+        return ok("{\"supported\":true,\"error\":\"Balance query failed (HTTP $status)\",\"raw\":null}")
+    }
+    let data = response.trim()
+    if !zoaholic.json.valid(data) {
+        for line in response.lines() {
+            let part = (std.text.strip_prefix(line.trim(), "data:") ?? line.clone()).trim()
+            if part.starts_with("{") && zoaholic.json.valid(part) { data = move part; break }
+        }
+    }
+    if !zoaholic.json.valid(data) { return ok(r#"{"supported":true,"error":"Invalid balance response","raw":null}"#) }
+    let mapping = zoaholic.json.get(request.balance, "mapping")
+    let kind = fallback(zoaholic.json.unquote(mapped_value(data, zoaholic.json.text(mapping, "value_type"))), "amount")
+    let total = as_number(data, mapping, "total")
+    let used = as_number(data, mapping, "used")
+    let available = as_number(data, mapping, "available")
+    let percent = as_number(data, mapping, "percent")
+    if kind == "percent" {
+        let multiplier = zoaholic.json.number(request.balance, "percent_multiplier", 1.0)
+        if percent.is_none() { percent = available }
+        if percent is .Some(value) { percent = .Some(value * multiplier) }
+    } else {
+        if total is .Some(t) && used is .Some(u) && available.is_none() { available = .Some(t - u) }
+        if total is .Some(t) && available is .Some(a) && used.is_none() { used = .Some(t - a) }
+        if used is .Some(u) && available is .Some(a) && total.is_none() { total = .Some(u + a) }
+        if total is .Some(t) && t > 0.0 && available is .Some(a) {
+            percent = .Some(std.f64.round(a / t * 10000.0) / 100.0)
+        }
+    }
+    let result = "{\"supported\":true,\"value_type\":${zoaholic.json.quote(kind)},\"total\":${finite_value(total)},\"used\":${finite_value(used)},\"available\":${finite_value(available)},\"percent\":${finite_value(percent)},\"error\":null,\"raw\":null}"
+    for field in ["currency", "level", "expires_at", "quota_inner", "quota_outer"] {
+        let value = mapped_value(data, zoaholic.json.text(mapping, field))
+        if field == "level" && zoaholic.json.unquote(value).starts_with("LEVEL_") {
+            value = zoaholic.json.quote(std.text.strip_prefix(zoaholic.json.unquote(value), "LEVEL_") ?? "")
+        }
+        result = zoaholic.json.set(result, field, fallback(value, "null"))
+    }
+    ok(move result)
+}

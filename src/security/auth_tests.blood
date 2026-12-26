@@ -1,0 +1,38 @@
+namespace zoaholic.security
+
+test "platform random tokens" {
+    provide { Crypto } {
+        let a = random_token()
+        assert a.len() == 43
+        assert a != random_token()
+    }
+}
+
+test "PBKDF2 login accepts legacy records, enforces limits and randomizes salts" {
+    provide { Crypto } {
+        let old = r"pbkdf2_sha256$120000$AAECAwQFBgcICQoLDA0ODw==$y5yFQlRQeLxXh1gH+jfGM99k0uDbYJv3Hnac2AYDo0Y="
+        assert verify_password("test-only", old)
+        assert !verify_password("bad", old)
+        assert !verify_password("test-only", old.replace("120000", "2000001"))
+        assert !verify_password("test-only", old.replace("120000", "0"))
+        assert !verify_password("test-only", old.replace("sha256", "sha512"))
+        let fresh = hash_password("fixture-密钥")
+        assert verify_password("fixture-密钥", fresh)
+        assert fresh != hash_password("fixture-密钥")
+        assert !verify_password("fixture", fresh)
+    }
+}
+
+test "admin sessions are signed, scoped to one identity, and expire" {
+    provide { Crypto } {
+        let key = random_token()
+        let token = issue_jwt("operator", key, 1700000000)
+        assert verify_jwt(token, "operator", key, 1700000010)
+        assert !verify_jwt(token, "operator", key, 1700604800)
+        assert !verify_jwt(token, "operator", random_token(), 1700000010)
+        assert !verify_jwt(token, "someone", key, 1700000010)
+        assert !verify_jwt(token.replace(".", ".X"), "operator", key, 1700000010)
+        assert issue_jwt("operator", "", 0).is_empty()
+        assert issue_jwt("operator", "dev-insecure-jwt-secret", 0).is_empty()
+    }
+}

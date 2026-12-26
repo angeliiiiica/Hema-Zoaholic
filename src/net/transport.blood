@@ -1,0 +1,192 @@
+namespace zoaholic.net
+
+pub extern service IO {
+    fn open() -> i32 = "zh_io_open"
+    fn close() = "zh_io_close"
+    fn peer(fd: i32, mut ip: [u8]) -> i32 = "zh_peer"
+    fn wait(fds: [i32], mut flags: [i32], ms: i32) -> i32 = "zh_wait"
+    priv fn start(url: [u8], method: [u8], headers: [u8], proxy: [u8], body: [u8],
+                  timeout_ms: i64, restricted: i32, aws_region: [u8], userpwd: [u8], tunnel: i32) -> u64 = "zh_start"
+    fn tunnel_send(handle: u64, data: [u8]) -> i64 = "zh_tunnel_send"
+    fn tunnel_recv(handle: u64, mut data: [u8]) -> i64 = "zh_tunnel_recv"
+    fn status(handle: u64) -> i32 = "zh_status"
+    fn result(handle: u64) -> i32 = "zh_result"
+    fn pending(handle: u64, head: i32) -> u64 = "zh_pending"
+    priv fn read(handle: u64, head: i32, mut out: [u8]) -> i32 = "zh_read"
+    fn drop(handle: u64) = "zh_drop"
+}
+
+pub fn address(fd: i32) -> str needs { IO } {
+    let ip = Vec.filled<u8>(64, 0)
+    let n = IO.peer(fd, mut ip)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(ip.view_of()[0..n.to_u64()]) ?? ""
+}
+
+pub fn accept(listener: std.os.Fd) -> i32 needs { std.sys.Net } {
+    let client = std.sys.Net.accept_nonblocking(listener) ?? return -1
+    std.os.into_raw(move client)
+}
+
+pub fn close_fd(fd: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+}
+
+priv fn blocked(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(n) => n == std.os.EINTR,
+        _ => false,
+    }
+}
+
+pub fn receive(fd: i32, mut input: std.bytes.Bytes) -> i64 needs { std.sys.Net } {
+    let socket = std.os.from_raw(fd)
+    let count: i64 = try {
+        let n = std.sys.Net.recv_upto(socket, mut input, 65536)?
+        if n == 0 { -1 } else { n.to_i64() }
+    } catch { e => if blocked(e) { 0 } else { -1 } }
+    let _ = std.os.into_raw(move socket)
+    count
+}
+
+pub fn flush(fd: i32, bytes: std.bytes.Bytes, offset: u64) -> i64 needs { std.sys.Net } {
+    let socket = std.os.from_raw(fd)
+    let count: i64 = try {
+        std.sys.Net.send_from(socket, bytes, offset)?.to_i64()
+    } catch { e => if blocked(e) { 0 } else { -1 } }
+    let _ = std.os.into_raw(move socket)
+    count
+}
+
+pub fn safe_line(value: str) -> bool {
+    if value.len() > 32768 { return false }
+    for c in value.chars() {
+        if c < 32 || c == 127 { return false }
+    }
+    true
+}
+
+priv fn outbound_headers(raw: str, content_type: str, beta: str) -> Option<str> {
+    let lines: str = ""
+    let seen: Set<str> = Set.new()
+    for f in zoaholic.json.fields(raw) {
+        let k = std.text.ascii_lower_str(f.key.trim())
+        if k.is_empty() || k.len() > 128 { return .None }
+        for i in 0..k.len() {
+            if !http.is_tchar(k.byte(i)) { return .None }
+        }
+        match k {
+            "host" | "content-length" | "transfer-encoding" | "connection" |
+            "proxy-connection" | "proxy-authorization" | "upgrade" | "keep-alive" |
+            "te" | "trailer" | "expect" | "accept-encoding" => continue,
+            "content-type" => if !content_type.is_empty() { continue },
+            _ => (),
+        }
+        let v = zoaholic.json.unquote(f.value)
+        if v.is_empty() { continue }
+        if !safe_line(v) || !seen.insert(k.clone()) { return .None }
+        lines.push("$k: $v\n")
+    }
+    if !content_type.is_empty() {
+        if !safe_line(content_type) { return .None }
+        lines.push("content-type: $content_type\n")
+    }
+    if !beta.is_empty() && !seen.contains("anthropic-beta") {
+        if !safe_line(beta) { return .None }
+        lines.push("anthropic-beta: $beta\n")
+    }
+    .Some(lines)
+}
+
+pub struct Upstream {
+    pub method: str = "POST"
+    pub url: str
+    pub headers: str = "{}"
+    pub proxy: str = ""
+    pub timeout: i64 = 120000
+    pub restricted: bool = false
+    pub content_type: str = ""
+    pub beta: str = ""
+    pub aws_region: str = ""
+    pub aws_userpwd: str = ""
+}
+
+pub fn Upstream.start(req: Upstream, body: [u8]) -> u64 needs { IO } {
+    let .Some(lines) = outbound_headers(req.headers, req.content_type, req.beta) else { return 0 }
+    if !safe_line(req.url) || !safe_line(req.proxy) || req.url.contains(" ") { return 0 }
+    let timeout: i64 = std.num.clamp(req.timeout, 1, 86400000)
+    IO.start(req.url, req.method, lines, req.proxy, body, timeout, if req.restricted { 1 } else { 0 },
+             req.aws_region, req.aws_userpwd, 0)
+}
+
+/// Start a verified TCP/TLS connection without sending an HTTP body.
+/// The WebSocket client owns the subsequent HTTP/1.1 upgrade exchange.
+pub fn Upstream.tunnel(req: Upstream) -> u64 needs { IO } {
+    if !safe_line(req.url) || !safe_line(req.proxy) || req.url.contains(" ") || !req.aws_region.is_empty() { return 0 }
+    let timeout = std.num.clamp(req.timeout, 1i64, 30000i64)
+    IO.start(req.url, "GET", "", req.proxy, "", timeout, if req.restricted { 1 } else { 0 }, "", "", 1)
+}
+
+pub fn Upstream.ws_headers(req: Upstream) -> Option<Vec<(str, str)>> {
+    let .Some(lines) = outbound_headers(req.headers, "", "") else { return .None }
+    if lines.len() > 65536 { return .None }
+    let headers: Vec<(str, str)> = []
+    for line in lines.lines() {
+        if line.is_empty() { continue }
+        let pair = line.split_once(":") ?? return .None
+        if pair.before.starts_with("sec-websocket-") || pair.before == "content-type" || pair.before == "accept" { continue }
+        headers.push((pair.before.clone(), pair.after.trim()))
+    }
+    .Some(headers)
+}
+
+pub struct Head {
+    pub status: i32 = 0
+    pub media: str = ""
+    pub extra: str = ""
+    pub tpm: i64 = 0
+}
+
+pub fn parse_response_headers(raw: str, status: i32) -> Head {
+    let out = Head { status: status }
+    let seen: Set<str> = Set.new()
+    for line in raw.lines() {
+        let pair = line.split_once(":") ?? continue
+        let name = std.text.ascii_lower_str(pair.before.trim())
+        let value = pair.after.trim()
+        if !safe_line(value) || value.len() > 2048 || !seen.insert(name.clone()) { continue }
+        if name == "content-type" {
+            out.media = std.text.ascii_lower_str(value.split(";")[0].trim())
+        } else if name == "retry-after" || name == "x-request-id" || name == "request-id" ||
+                  name.starts_with("x-ratelimit-") || name.starts_with("anthropic-ratelimit-") {
+            let valid = true
+            for i in 0..name.len() {
+                if !http.is_tchar(name.byte(i)) { valid = false }
+            }
+            if valid { out.extra.push("$name: $value\r\n") }
+            if name == "x-ratelimit-limit-tokens" {
+                out.tpm = std.num.parse_i64(value.replace(",", "")) ?? 0
+            }
+        }
+    }
+    out
+}
+
+pub fn response_head(handle: u64) -> Head needs { IO } {
+    let code = IO.status(handle)
+    if code == 0 { return Head {} }
+    let data = Vec.filled<u8>(IO.pending(handle, 1), 0)
+    if IO.read(handle, 1, mut data) != 1 { return Head { status: code } }
+    parse_response_headers(std.text.from_utf8_lossy(data), code)
+}
+
+pub fn pull(handle: u64, mut into: std.bytes.Bytes, limit: u64) -> bool needs { IO } {
+    let count = IO.pending(handle, 0)
+    if count == 0 { return true }
+    if into.len() + count > limit { return false }
+    let data = Vec.filled<u8>(count, 0)
+    if IO.read(handle, 0, mut data) != 1 { return false }
+    into.push_bytes(data)
+    true
+}

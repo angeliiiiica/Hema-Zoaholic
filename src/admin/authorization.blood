@@ -1,0 +1,284 @@
+namespace zoaholic.admin
+
+/// Authorization state is short-lived, instance-local and never serialized.
+/// Keep only the digest of the initiating administrator credential.
+pub struct Flows {
+    priv pending: Map<str, Authorization> = Map.new()
+}
+
+priv struct Authorization {
+    session: str
+    provider: str
+    engine: str
+    verifier: str
+    client_id: str
+    redirect: str
+    saved_provider: bool
+    issued_at: i64
+}
+
+pub fn new_flows() -> Flows { Flows {} }
+
+/// A private, single-use POST for the managed outbound transport. Never
+/// forward its payload, the upstream response, or upstream errors to the UI.
+pub struct Exchange {
+    pub provider: str
+    pub engine: str
+    pub requested_at: i64
+    pub account: str
+    pub url: str
+    pub headers: str
+    pub payload: str
+    priv saved_provider: bool = false
+}
+
+/// Finish an exchange against the latest transactional snapshot. The only
+/// browser-visible identifier is a locally issued handle. In particular, an
+/// issuer cannot select another account to replace or inject configuration.
+pub fn exchange_result(job: Exchange, status: i32, body: str, config: str, now: i64, oauth: str) -> Reply needs { zoaholic.security.Crypto } {
+    if now < job.requested_at || now - job.requested_at > 90 {
+        return oauth_error(504, "OAuth exchange timed out")
+    }
+    if status < 200 || status >= 300 || body.len() > 131072 || !object_valid(body) ||
+       !zoaholic.json.text(body, "error").is_empty() || zoaholic.json.text(body, "access_token").trim().is_empty() {
+        return oauth_error(502, "OAuth exchange failed. Start a new login.")
+    }
+    if job.saved_provider && provider_for(config, job.provider).is_empty() {
+        return oauth_error(409, "The provider no longer exists")
+    }
+    if !zoaholic.json.get(zoaholic.json.get(oauth, job.provider), job.account).is_empty() {
+        return oauth_error(409, "Account identifier already in use")
+    }
+    let input = zoaholic.json.set("{}", "provider", zoaholic.json.quote(job.provider))
+    input = zoaholic.json.set(input, "type", zoaholic.json.quote(job.engine))
+    input = zoaholic.json.set(input, "key_id", zoaholic.json.quote(job.account))
+    for key in ["access_token", "refresh_token", "expires_in", "expires_at", "account_id", "chatgpt_account_id", "project_id", "organization_id"] {
+        let raw = zoaholic.json.get(body, key)
+        if present(raw) { input = zoaholic.json.set(input, key, raw) }
+    }
+    let expires = oauth_expiry(input, now) ?? return oauth_error(502, "Invalid OAuth token expiry")
+    if (present(zoaholic.json.get(input, "expires_at")) || present(zoaholic.json.get(input, "expires_in"))) && expires <= now {
+        return oauth_error(502, "OAuth token already expired")
+    }
+    import_records(AccountStore { body: input, config, oauth, now }, false)
+}
+
+priv fn trusted_redirect(redirect: str) -> bool {
+    if redirect.len() > 2048 || !std.text.is_ascii(redirect) || contains_control(redirect) { return false }
+    if !redirect.starts_with("https://") && !redirect.starts_with("http://") { return false }
+    for invalid in [" ", "\\", "@", "?", "#", "%"] { if redirect.contains(invalid) { return false } }
+    let parsed = std.url.parse(redirect) catch { std.Malformed {} => return false }
+    if !parsed.userinfo.is_empty() || parsed.host.is_empty() || parsed.port == .Some(0) { return false }
+    if parsed.scheme == "https" { return true }
+    parsed.scheme == "http" && (parsed.host == "localhost" || parsed.host == "127.0.0.1" ||
+        parsed.host == "[::1]" || parsed.host == "::1")
+}
+
+priv fn authorization_endpoint(engine: str) -> str {
+    match engine {
+        "claude-code" => "https://claude.ai/oauth/authorize",
+        "codex" => "https://auth.openai.com/oauth/authorize",
+        "gemini-cli" | "antigravity" => "https://accounts.google.com/o/oauth2/v2/auth",
+        "grok" => "https://auth.x.ai/oauth2/authorize",
+        _ => "",
+    }
+}
+
+priv fn authorization_issuer(engine: str) -> str {
+    match engine {
+        "claude-code" => "https://claude.ai",
+        "codex" => "https://auth.openai.com",
+        "gemini-cli" | "antigravity" => "https://accounts.google.com",
+        "grok" => "https://auth.x.ai",
+        _ => "",
+    }
+}
+
+priv fn browser_enabled(client: zoaholic.oauth.Client) -> bool {
+    !authorization_endpoint(client.engine).is_empty() && !zoaholic.oauth.issuer(client.engine).is_empty() &&
+        !client.client_id.is_empty() && client.client_id.len() <= 1024 && !contains_control(client.client_id) &&
+        trusted_redirect(client.redirect_uri)
+}
+
+priv fn browser_engines(clients: Vec<zoaholic.oauth.Client>) -> Vec<str> {
+    let result: Vec<str> = []
+    for client in clients {
+        if browser_enabled(client) { result.push(client.engine.clone()) }
+    }
+    result
+}
+
+priv fn authorization_client(engine: str, clients: Vec<zoaholic.oauth.Client>) -> Option<zoaholic.oauth.Client> {
+    for client in clients {
+        if client.engine == engine && browser_enabled(client) { return .Some(client.clone()) }
+    }
+    .None
+}
+
+priv fn authorization_scopes(engine: str) -> str {
+    match engine {
+        "claude-code" => "user:profile user:inference user:sessions:claude_code",
+        "codex" => "openid profile offline_access",
+        "gemini-cli" | "antigravity" => "https://www.googleapis.com/auth/cloud-platform",
+        "grok" => "openid offline_access grok-cli:access api:access",
+        _ => "",
+    }
+}
+
+priv fn oauth_field(mut data: str, name: str, value: str) {
+    if !data.is_empty() { data.push("&") }
+    data.push("$name=")
+    std.enc.push_percent(mut data, value, .Form)
+}
+
+priv fn authorization_url(client: zoaholic.oauth.Client, state: str, verifier: str) -> str needs { zoaholic.security.Crypto } {
+    let params = "response_type=code&code_challenge_method=S256"
+    oauth_field(mut params, "client_id", client.client_id)
+    oauth_field(mut params, "redirect_uri", client.redirect_uri)
+    oauth_field(mut params, "scope", authorization_scopes(client.engine))
+    oauth_field(mut params, "state", state)
+    let challenge = std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad)
+    oauth_field(mut params, "code_challenge", challenge)
+    if client.engine == "claude-code" { params.push("&code=true") }
+    if client.engine == "codex" { params.push("&prompt=login&codex_cli_simplified_flow=true") }
+    if client.engine == "gemini-cli" || client.engine == "antigravity" { params.push("&access_type=offline&prompt=consent") }
+    if client.engine == "grok" {
+        let nonce = zoaholic.security.random_token()
+        if nonce.is_empty() { return "" }
+        oauth_field(mut params, "nonce", nonce)
+    }
+    "${authorization_endpoint(client.engine)}?$params"
+}
+
+priv fn expire_pending(mut flows: Flows, now: i64) {
+    let stale: Vec<str> = []
+    for key in flows.pending.keys_view() {
+        if flows.pending.get_view(key) is .Some(flow) {
+            if now < flow.issued_at || now - flow.issued_at >= 300 { stale.push(key.clone()) }
+        }
+    }
+    for key in stale { let _ = flows.pending.remove(key) }
+}
+
+priv fn authorization_digest(value: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(value))
+}
+
+priv fn matching_provider(provider: str, engine: str) -> bool {
+    zoaholic.json.text(provider, "engine") == engine && zoaholic.json.text(provider, "auth_mode") != "api_key"
+}
+
+priv fn begin_authorization(request: Request, mut flows: Flows, clients: Vec<zoaholic.oauth.Client>) -> Reply needs { zoaholic.security.Crypto } {
+    if request.method != "GET" { return oauth_error(405, "Method not allowed") }
+    let name = zoaholic.json.text(request.query, "provider").trim()
+    let engine = zoaholic.json.text(request.query, "type").trim()
+    if !provider_name_valid(name) { return oauth_error(400, "provider is required") }
+    let .Some(client) = authorization_client(engine, clients) else {
+        return oauth_error(501, "Browser login requires a configured OAuth client and redirect URI")
+    }
+    let provider = provider_for(request.config, name)
+    if !provider.is_empty() && !matching_provider(provider, engine) {
+        return oauth_error(409, "Provider authentication type does not match")
+    }
+    expire_pending(mut flows, request.now)
+    if flows.pending.len() >= 64 { return oauth_error(429, "Too many pending logins. Try again later.") }
+    let state = zoaholic.security.random_token()
+    let verifier = zoaholic.security.random_token()
+    if state.is_empty() || verifier.is_empty() { return oauth_error(503, "Randomness unavailable") }
+    let url = authorization_url(client, state, verifier)
+    if url.is_empty() { return oauth_error(503, "Randomness unavailable") }
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field_str("mode", "manual")
+    writer.field_str("state", state)
+    writer.field_str("auth_url", url)
+    writer.field_str("redirect_uri", client.redirect_uri)
+    writer.field_str("issuer", authorization_issuer(engine))
+    writer.end_object()
+    flows.pending.insert(authorization_digest(state), Authorization {
+        session: authorization_digest(request.token), provider: name, engine, verifier,
+        client_id: client.client_id, redirect: client.redirect_uri, saved_provider: !provider.is_empty(),
+        issued_at: request.now
+    })
+    ok(writer.finish())
+}
+
+priv fn exchange_payload(client: zoaholic.oauth.Client, flow: Authorization, code: str, state: str) -> str {
+    if flow.engine == "claude-code" {
+        let data = std.json.Writer.new()
+        data.begin_object()
+        data.field_str("grant_type", "authorization_code")
+        data.field_str("client_id", flow.client_id)
+        if !client.secret.is_empty() { data.field_str("client_secret", client.secret) }
+        data.field_str("redirect_uri", flow.redirect)
+        data.field_str("code", code)
+        data.field_str("code_verifier", flow.verifier)
+        data.field_str("state", state)
+        data.end_object()
+        return data.finish()
+    }
+    let params = "grant_type=authorization_code"
+    oauth_field(mut params, "client_id", flow.client_id)
+    if !client.secret.is_empty() { oauth_field(mut params, "client_secret", client.secret) }
+    oauth_field(mut params, "redirect_uri", flow.redirect)
+    oauth_field(mut params, "code", code)
+    oauth_field(mut params, "code_verifier", flow.verifier)
+    params
+}
+
+priv fn valid_callback(request: Request, flow: Authorization) -> bool needs { zoaholic.security.Crypto } {
+    if !zoaholic.security.equal(flow.session, authorization_digest(request.token)) { return false }
+    if zoaholic.json.text(request.body, "provider").trim() != flow.provider { return false }
+    let issuer = zoaholic.json.text(request.body, "iss")
+    if !issuer.is_empty() && issuer != authorization_issuer(flow.engine) { return false }
+    let redirect = zoaholic.json.text(request.body, "redirect_uri")
+    if !redirect.is_empty() && redirect != flow.redirect { return false }
+    true
+}
+
+/// Match state and caller before consuming the pending flow. A network
+/// failure or issuer rejection still consumes this challenge.
+priv fn finish_authorization(request: Request, mut flows: Flows, clients: Vec<zoaholic.oauth.Client>) -> Reply needs { zoaholic.security.Crypto } {
+    if request.method != "POST" { return oauth_error(405, "Method not allowed") }
+    if !object_valid(request.body) { return oauth_error(400, "Expected a JSON object") }
+    let state = zoaholic.json.text(request.body, "state")
+    let code = zoaholic.json.text(request.body, "code").trim()
+    if state.len() != 43 || code.is_empty() || code.len() > 8192 || !std.text.is_ascii(code) ||
+       contains_control(code) || code.contains(" ") || code.contains("://") {
+        return oauth_error(400, "A valid authorization code and state are required")
+    }
+    expire_pending(mut flows, request.now)
+    let key = authorization_digest(state)
+    let .Some(pending) = flows.pending.get_view(key) else { return oauth_error(400, "Invalid or expired state") }
+    if !valid_callback(request, pending) { return oauth_error(400, "Invalid or expired state") }
+    if code.contains("#") {
+        let parts = std.text.splitn(code, "#", 2)
+        if pending.engine != "claude-code" || parts.len() != 2 || parts[0].is_empty() || parts[1] != state {
+            return oauth_error(400, "Invalid authorization state")
+        }
+        code = parts[0].clone()
+    }
+    let .Some(flow) = flows.pending.remove(key) else { return oauth_error(400, "Invalid or expired state") }
+    let .Some(client) = authorization_client(flow.engine, clients) else { return oauth_error(409, "OAuth client changed") }
+    if flow.client_id != client.client_id || flow.redirect != client.redirect_uri {
+        return oauth_error(409, "OAuth client changed")
+    }
+    let provider = provider_for(request.config, flow.provider)
+    if (provider.is_empty() && flow.saved_provider) || (!provider.is_empty() && !matching_provider(provider, flow.engine)) {
+        return oauth_error(409, "Provider authentication type changed")
+    }
+    let suffix = zoaholic.security.random_token()
+    if suffix.len() < 20 { return oauth_error(503, "Randomness unavailable") }
+    let headers = if flow.engine == "claude-code" {
+        r#"{"Accept":"application/json","Content-Type":"application/json"}"#
+    } else {
+        r#"{"Accept":"application/json","Content-Type":"application/x-www-form-urlencoded"}"#
+    }
+    let payload = exchange_payload(client, flow, code, state)
+    let job = Exchange {
+        url: zoaholic.oauth.issuer(flow.engine), account: "account_${suffix[0..20]}",
+        provider: flow.provider, engine: flow.engine, saved_provider: flow.saved_provider,
+        headers, payload, requested_at: request.now
+    }
+    Reply { exchange: .Some(move job) }
+}

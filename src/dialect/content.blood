@@ -1,0 +1,302 @@
+namespace zoaholic.dialect
+
+// Shared content model for complete messages, response choices and streaming
+// deltas. Tool arguments stay as text so fragments can be joined losslessly.
+priv struct Block {
+    kind: str
+    text: str = ""
+    id: str = ""
+    name: str = ""
+    signature: str = ""
+    mime: str = ""
+    uri: str = ""
+    filename: str = ""
+    detail: str = ""
+    failed: bool = false
+    index: u64 = 0
+}
+
+priv struct Turn {
+    role: str
+    blocks: Vec<Block> = []
+}
+
+// Some Gemini clients use function names rather than IDs on responses.
+// Preserve the original IDs even for multiple concurrent calls to one name.
+priv struct Calls {
+    pending: Vec<(str, str)> = []
+    serial: u64 = 0
+}
+
+priv fn bind_call(mut calls: Calls, mut b: Block, target: str) {
+    if b.kind == "call" {
+        if b.id.is_empty() { b.id = "call_${calls.serial}" }
+        calls.serial += 1
+        if !b.signature.is_empty() && !b.id.contains("__thought__") {
+            b.id.push("__thought__")
+            b.id.push(b.signature)
+        }
+        calls.pending.push((b.id.clone(), b.name.clone()))
+    } else if b.kind == "result" {
+        for i in 0..calls.pending.len() {
+            let pair = calls.pending[i]
+            let matched = if b.id.is_empty() { pair.1 == b.name }
+                else { pair.0 == b.id || pair.0.starts_with("${b.id}__thought__") }
+            if matched {
+                b.id = pair.0.clone()
+                b.name = pair.1.clone()
+                let _ = calls.pending.try_remove(i)
+                return
+            }
+        }
+        // A truncated history can start with a tool result. Keeping the
+        // output as text avoids an invalid message referencing a missing call.
+        if target == "claude" || (target == "gemini" && b.name.is_empty()) { b.kind = "text" }
+    }
+}
+
+priv fn joined_text(n: Node, separator: str) -> str {
+    if !n.array() { return n.as_text() }
+    let pieces: Vec<str> = []
+    for i in 0..n.count() {
+        let part = n.at(i)
+        if part.string() { pieces.push(part.value()) }
+        else if part.get("text").string() { pieces.push(part.text("text")) }
+        else if part.get("summary").string() { pieces.push(part.text("summary")) }
+        else if part.get("thinking").string() { pieces.push(part.text("thinking")) }
+    }
+    std.text.join(pieces, separator)
+}
+
+priv fn data_uri(mime: str, data: str) -> str { "data:${mime};base64,$data" }
+
+priv fn media_block(kind: str, source: Node) -> Block {
+    let mime = source.either("mimeType", "mime_type").value()
+    if mime.is_empty() { mime = source.text("media_type") }
+    let uri = source.either("fileUri", "file_uri").value()
+    if uri.is_empty() { uri = source.either("url", "file_url").value() }
+    if uri.is_empty() {
+        let data = source.either("data", "file_data").value()
+        if data.starts_with("data:") { uri = data }
+        else if !data.is_empty() {
+            if mime.is_empty() {
+                mime = if kind == "image" { "image/png" } else { "application/octet-stream" }
+            }
+            uri = data_uri(mime, data)
+        }
+    }
+    if uri.starts_with("data:") {
+        if std.text.find_sub_in(uri, 5, uri.len(), ";base64,") is .Some(end) {
+            mime = uri[5..end].clone()
+        }
+    }
+    let image = kind == "image" || mime.starts_with("image/")
+    Block {
+        kind: if image { "image" } else { "file" },
+        mime, uri, id: source.text("file_id"),
+        filename: source.text("filename"), detail: source.text("detail"),
+    }
+}
+
+priv fn signature(n: Node) -> str {
+    let google = n.get("extra_content").get("google")
+    let sig = google.either("thoughtSignature", "thought_signature").value()
+    if !sig.is_empty() { return sig }
+    let direct = n.either("thoughtSignature", "thought_signature").value()
+    if !direct.is_empty() { return direct }
+    // Responses items also carry a separate output item ID. The signed
+    // function ID is call_id. Chat uses id for the same purpose.
+    for key in ["call_id", "id"] {
+        let id = n.text(key)
+        if (try id.split_once("__thought__")).ok() is .Some(pair) {
+            if !pair.after.is_empty() { return pair.after.clone() }
+        }
+    }
+    ""
+}
+
+priv fn read_call(n: Node) -> Block {
+    let f = if n.get("function").object() { n.get("function") } else { n }
+    let args = f.either("arguments", "input")
+    let text = if args.exists() { args.as_text() } else { "{}" }
+    Block {
+        kind: "call", name: f.text("name"), text,
+        id: n.either("call_id", "id").value(), signature: signature(n),
+    }
+}
+
+priv fn read_gemini_part(n: Node) -> Option<Block> {
+    let sig = signature(n)
+    let call = n.either("functionCall", "function_call")
+    if call.object() {
+        let args = call.get("args")
+        return .Some(Block {
+            kind: "call", name: call.text("name"), id: call.text("id"), signature: sig,
+            text: if args.exists() { args.as_text() } else { "{}" },
+        })
+    }
+    let result = n.either("functionResponse", "function_response")
+    if result.object() {
+        let payload = result.get("response")
+        let text = payload.as_text()
+        if payload.object() {
+            let omit: Vec<str> = []
+            for key in payload.keys() {
+                if key.starts_with("media_ref") || payload.get(key).get("$$ref").present() {
+                    omit.push(key.clone())
+                }
+            }
+            if !omit.is_empty() { text = patch(payload, omit, []).encode() }
+        }
+        return .Some(Block {
+            kind: "result", name: result.text("name"), id: result.text("id"), text,
+        })
+    }
+    let media = n.either("inlineData", "inline_data")
+    if !media.object() { media = n.either("fileData", "file_data") }
+    if media.object() {
+        let b = media_block("file", media)
+        b.signature = sig
+        return .Some(b)
+    }
+    if n.get("text").string() || !sig.is_empty() {
+        return .Some(Block {
+            kind: if n.get("thought").boolean() { "thinking" } else { "text" },
+            text: n.text("text"), signature: sig,
+        })
+    }
+    .None
+}
+
+priv fn read_part(n: Node, source: str) -> Option<Block> {
+    if n.string() { return .Some(Block { kind: "text", text: n.value() }) }
+    if source == "gemini" { return read_gemini_part(n) }
+    let kind = n.text("type")
+    if kind == "thinking" || kind == "reasoning_text" || kind == "summary_text" {
+        return .Some(Block {
+            kind: "thinking", text: n.either("thinking", "text").value(),
+            signature: n.text("signature"),
+        })
+    }
+    if kind == "tool_use" || kind == "function_call" || kind == "custom_tool_call" {
+        return .Some(read_call(n))
+    }
+    if kind == "tool_result" {
+        return .Some(Block {
+            kind: "result", id: n.either("tool_use_id", "toolUseId").value(),
+            text: joined_text(n.get("content"), "\n"), failed: n.get("is_error").boolean(),
+        })
+    }
+    if kind == "image" || kind == "document" { return .Some(media_block(kind, n.get("source"))) }
+    if kind == "file" || kind == "input_file" {
+        return .Some(media_block("file", if n.get("file").object() { n.get("file") } else { n }))
+    }
+    if kind == "image_url" || kind == "input_image" {
+        let url = n.get("image_url")
+        if url.object() { return .Some(media_block("image", url)) }
+        let image = media_block("image", n)
+        if url.string() { image.uri = url.value() }
+        return .Some(image)
+    }
+    if kind == "input_audio" {
+        let audio = n.get("input_audio")
+        let format = fallback(audio.text("format"), "wav")
+        let mime = "audio/$format"
+        return .Some(Block { kind: "audio", uri: data_uri(mime, audio.text("data")), mime })
+    }
+    if kind == "refusal" { return .Some(Block { kind: "refusal", text: n.text("refusal") }) }
+    if n.get("text").string() { return .Some(Block { kind: "text", text: n.text("text") }) }
+    .None
+}
+
+priv fn read_parts(mut blocks: Vec<Block>, content: Node, source: str) {
+    if content.string() { blocks.push(Block { kind: "text", text: content.value() }); return }
+    for i in 0..content.count() {
+        if read_part(content.at(i), source) is .Some(b) { blocks.push(b) }
+    }
+}
+
+priv fn read_message(n: Node, source: str) -> Vec<Block> {
+    let blocks: Vec<Block> = []
+    let reasoning = n.either("reasoning_content", "reasoning")
+    if reasoning.string() || reasoning.array() {
+        blocks.push(Block { kind: "thinking", text: joined_text(reasoning, "") })
+    }
+    read_parts(mut blocks, n.either("content", "parts"), source)
+    if n.get("refusal").string() { blocks.push(Block { kind: "refusal", text: n.text("refusal") }) }
+    let calls = n.get("tool_calls")
+    for i in 0..calls.count() {
+        let b = read_call(calls.at(i))
+        b.index = i
+        if i == 0 && b.signature.is_empty() { b.signature = signature(n) }
+        blocks.push(b)
+    }
+    if n.get("function_call").object() { blocks.push(read_call(n.get("function_call"))) }
+    blocks
+}
+
+priv fn read_turn(n: Node, source: str) -> Turn {
+    if n.string() { return Turn { role: "user", blocks: [Block { kind: "text", text: n.value() }] } }
+    let kind = n.text("type")
+    if kind == "reasoning" {
+        let summary = joined_text(n.get("summary"), "")
+        summary.push(joined_text(n.get("content"), ""))
+        return Turn { role: "assistant", blocks: [Block { kind: "thinking", text: summary }] }
+    }
+    if kind == "function_call" || kind == "custom_tool_call" {
+        return Turn { role: "assistant", blocks: [read_call(n)] }
+    }
+    let role = n.text("role")
+    if role == "tool" || role == "function" || kind == "function_call_output" || kind == "custom_tool_call_output" {
+        let output = n.either("output", "content")
+        let text = if output.array() && role == "tool" { joined_text(output, "\n") } else { output.as_text() }
+        let id = n.either("call_id", "tool_call_id").value()
+        return Turn { role: "user", blocks: [Block {
+            kind: "result", name: n.text("name"), text, id: fallback(id, n.text("id")),
+        }] }
+    }
+    if role == "model" { role = "assistant" }
+    if role.is_empty() { role = "user" }
+    Turn { role, blocks: read_message(n, source) }
+}
+
+priv fn read_turns(root: Node, source: str, target: str) -> Vec<Turn> {
+    let turns: Vec<Turn> = []
+    let history = root.get("messages")
+    let system = root.get("system")
+    if source == "responses" { history = root.get("input"); system = root.get("instructions") }
+    if source == "gemini" {
+        history = root.get("contents")
+        system = root.either("systemInstruction", "system_instruction").get("parts")
+    }
+    if system.exists() {
+        let text = joined_text(system, "")
+        if !text.is_empty() { turns.push(Turn { role: "system", blocks: [Block { kind: "text", text }] }) }
+    }
+    if (source == "responses" && history.string()) || (source == "gemini" && history.object()) {
+        turns.push(read_turn(history, source))
+        return turns
+    }
+    let calls = Calls {}
+    for i in 0..history.count() {
+        let item = history.at(i)
+        let turn = read_turn(item, source)
+        if turn.blocks.is_empty() { continue }
+        // Results must refer to the preceding call group. Responses may
+        // encode a parallel group as several consecutive assistant items.
+        if turn.role == "assistant" && (source != "responses" || turns.is_empty() || turns[turns.len() - 1].role != "assistant") {
+            calls.pending.clear()
+        }
+        if turn.role == "user" && !has_kind(turn.blocks, "result") { calls.pending.clear() }
+        for b in mut turn.blocks { bind_call(mut calls, mut b, target) }
+        if source == "responses" && turn.role == "assistant" && !turns.is_empty() {
+            let last = turns.len() - 1
+            if turns[last].role == "assistant" {
+                turns[last].blocks.append_move(move turn.blocks)
+                continue
+            }
+        }
+        turns.push(turn)
+    }
+    turns
+}

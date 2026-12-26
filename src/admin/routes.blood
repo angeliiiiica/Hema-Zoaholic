@@ -1,0 +1,148 @@
+namespace zoaholic.admin
+
+/// Borrow the request and a consistent snapshot for its entire lifetime.
+/// Query is a decoded JSON object, now is UTC in seconds, logs are newest first.
+pub struct Request {
+    pub method: view str
+    pub path: view str
+    pub query: view str
+    pub body: view str
+    pub token: view str
+    pub client_ip: view str
+    pub config: view str
+    pub identity: view str
+    pub now: i64
+    pub logs: view str
+    pub oauth: view str
+    pub refresh_engines: view str
+    pub retain: u64 = 10000
+    pub timeouts: zoaholic.routing.Timeouts = zoaholic.routing.Timeouts {}
+}
+
+priv fn quota_route(request: Request, mut state: zoaholic.routing.State) -> Reply {
+    let method = request.method
+    let path = request.path
+    let config = request.config
+    let body = request.body
+    let now_ms = request.now * 1000
+    if path == "/v1/api_keys_states" && method == "GET" {
+        return ok(zoaholic.routing.quota_status(state, config, now_ms))
+    }
+    if path == "/v1/channels/key_status" && method == "GET" {
+        return ok(zoaholic.routing.key_status(state, config, now_ms))
+    }
+    if method != "POST" { return problem(405, "Method not allowed") }
+    if !object_valid(body) { return problem(400, "Expected a JSON object") }
+    if path == "/v1/api_keys/quota/reset" {
+        let api = zoaholic.json.text(body, "api_key").trim()
+        let key = zoaholic.json.text(body, "status_key").trim()
+        if api.is_empty() || key.is_empty() { return problem(400, "api_key and status_key are required") }
+        let result = zoaholic.routing.reset_quota(mut state, config, api, key, now_ms)
+        if result.is_empty() { return problem(404, "Quota counter not found for this API key") }
+        return ok(move result)
+    }
+    if path == "/v1/channels/key_status/re_enable" {
+        let provider = zoaholic.json.text(body, "provider")
+        let key = zoaholic.json.text(body, "key")
+        if provider.is_empty() || key.is_empty() { return problem(400, "Missing provider or key") }
+        if !zoaholic.routing.re_enable(mut state, config, provider, key) { return problem(404, "Provider key not found") }
+        return ok("{\"status\":\"re_enabled\",\"provider\":${zoaholic.json.quote(provider)}}")
+    }
+    problem(405, "Method not allowed")
+}
+
+priv fn initialized(identity: str) -> bool {
+    !zoaholic.json.text(identity, "username").is_empty() &&
+        !zoaholic.json.text(identity, "password_hash").is_empty() &&
+        !zoaholic.json.text(identity, "jwt_secret").is_empty()
+}
+
+pub fn ready(config: str, identity: str) -> bool {
+    initialized(identity) && !zoaholic.json.items(zoaholic.json.get(config, "api_keys")).is_empty()
+}
+
+/// A zero status authorizes an outbound channel operation. Only the three
+/// named routes may yield it and the host must never send it as an HTTP code.
+pub fn handle(request: Request, mut state: zoaholic.routing.State, mut flows: Flows,
+              clients: Vec<zoaholic.oauth.Client>) -> Reply needs { zoaholic.security.Crypto } {
+    let method = request.method
+    let path = request.path
+    let query = request.query
+    let body = request.body
+    let config = request.config
+    let identity = request.identity
+    let now = request.now
+    let logs = request.logs
+    if !zoaholic.routing.global_allowed(config, request.client_ip) { return problem(403, "Permission denied") }
+    if path.starts_with("/setup/") {
+        if !zoaholic.routing.validate(config).is_empty() ||
+           (!identity.is_empty() && (!object_valid(identity) || (!zoaholic.json.fields(identity).is_empty() && !initialized(identity)))) {
+            return problem(503, "Initialization state is unavailable")
+        }
+        if path == "/setup/status" && method == "GET" { return ok(std.json.encode(setup_state(config, identity))) }
+        if path == "/setup/init" && method == "POST" { return setup(request) }
+        return problem(405, "Method not allowed")
+    }
+    if path == "/auth/login" && method == "POST" { return login(body, identity, now) }
+    if !ready(config, identity) {
+        return problem(503, "Initialization required. Please visit /setup.")
+    }
+    let token: str = request.token.to_owned()
+    let client_ip: str = request.client_ip.to_owned()
+    let session = valid_session(identity, token, now)
+    if session && !zoaholic.routing.admin_allowed(config, request.client_ip) { return problem(403, "Permission denied") }
+    if path == "/auth/me" && method == "GET" {
+        if !session { return problem(403, "Invalid or missing credentials") }
+        let username = zoaholic.json.text(identity, "username")
+        return ok("{\"username\":${zoaholic.json.quote(username)},\"role\":\"admin\"}")
+    }
+    if !session {
+        let access = zoaholic.routing.authenticate(config, token, client_ip)
+        if access.status != 200 { return problem(403, "Invalid or missing credentials") }
+        if !access.admin {
+            if path == "/v1/token_usage" && method == "GET" {
+                return token_usage(query, config, now, logs, access.key_id)
+            }
+            return problem(403, "Permission denied")
+        }
+    }
+
+    if path == "/v1/providers" || path.starts_with("/v1/providers/") { return reconcile_accounts(request, provider_route(request)) }
+    if path == "/v1/plugins" || path.starts_with("/v1/plugins/") { return plugin_route(method, path, config) }
+    if path.starts_with("/v1/workspace/") { return reconcile_accounts(request, workspace_route(request)) }
+    if path.starts_with("/v1/system/") { return system_route(request, clients) }
+    if path == "/v1/oauth/authorize" { return begin_authorization(request, mut flows, clients) }
+    if path == "/v1/oauth/exchange" { return finish_authorization(request, mut flows, clients) }
+    if path.starts_with("/v1/oauth/") { return oauth_route(request) }
+    if path == "/v1/api_keys_states" || path == "/v1/api_keys/quota/reset" ||
+       path == "/v1/channels/key_status" || path == "/v1/channels/key_status/re_enable" {
+        return quota_route(request, mut state)
+    }
+    if method == "GET" {
+        if path == "/v1/api_config" { return config_view(config, request.timeouts) }
+        if path == "/v1/playground/keys" { return playground_keys(config) }
+        if path == "/v1/channels" { return channel_list() }
+        if path == "/v1/channels/balance_templates" { return ok("{\"templates\":$BALANCE_TEMPLATES}") }
+        if path == "/v1/token_usage" { return token_usage(query, config, now, logs, "") }
+        if path == "/v1/generate-api-key" {
+            let key = generated_key()
+            if key.is_empty() { return problem(503, "Randomness unavailable") }
+            return ok("{\"api_key\":${zoaholic.json.quote(key)}}")
+        }
+    }
+    if method == "POST" {
+        if path == "/v1/api_config/update" { return reconcile_accounts(request, update_config(body, config)) }
+        if path == "/v1/add_credits" { return add_credits(query, config, now) }
+        if path.starts_with("/v1/channels/") {
+            if !object_valid(body) { return problem(400, "Expected a JSON object") }
+            if path == "/v1/channels/models_by_groups" { return group_catalog(body, config) }
+            if path == "/v1/channels/test" || path == "/v1/channels/fetch_models" || path == "/v1/channels/balance" {
+                if session && zoaholic.security.equal(token, channel_key(body, zoaholic.json.get(body, "provider_snapshot"))) {
+                    return problem(400, "A console session cannot be used as an upstream credential")
+                }
+                return Reply { status: 0 }
+            }
+        }
+    }
+    stats_route(request)
+}

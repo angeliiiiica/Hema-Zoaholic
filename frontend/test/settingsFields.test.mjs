@@ -8,9 +8,29 @@ const { outputFiles } = await build({
   entryPoints: [fileURLToPath(new URL('../src/pages/settings/fields.ts', import.meta.url))],
   bundle: true, write: false, platform: 'node', format: 'esm',
 });
-const { readPrices, serializePrices, initialCleanup, cleanupPayload } = await import(
+const { readPrices, serializePrices, initialCleanup, cleanupPayload, retentionNotice, validRetentionClock, validRetentionZone } = await import(
   `data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString('base64')}`
 );
+
+test('native retention explicitly distinguishes a disabled journal from a row cap', () => {
+  assert.match(retentionNotice(0), /关闭新增/);
+  assert.match(retentionNotice(25), /25 条/);
+  assert.match(retentionNotice(10000), /10,000/);
+});
+
+test('native cleanup time uses UTC and explicit fixed offsets through 14 hours', () => {
+  for (const zone of [undefined, '', 'UTC', '+08:00', '-04:30', '+13:59', '-14:00', '+14:00']) {
+    assert.equal(validRetentionZone(zone), true);
+  }
+  for (const zone of [null, 'Asia/Shanghai', 'UTC+8', ' +08:00 ', '08:00', '+8:00', '14', '-14:01', '+15:00', '+03:60', 8]) {
+    assert.equal(validRetentionZone(zone), false);
+  }
+});
+
+test('cleanup clock uses the backend HH:MM contract and the default only when absent', () => {
+  for (const valid of [undefined, '00:00', '03:00', '23:59']) assert.equal(validRetentionClock(valid), true);
+  for (const invalid of [null, '', '3am', '3:00', '10:60', '24:00', '12:30:00']) assert.equal(validRetentionClock(invalid), false);
+});
 
 test('price drafts preserve explicit zero and automatic cached prices and reject duplicates', () => {
   const prices = { 'model-v1': '1,2,0', default: '0.001,0.01' };

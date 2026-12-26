@@ -1,0 +1,188 @@
+namespace zoaholic.dialect
+
+priv fn stream_meta(mut s: Stream, root: Node) {
+    if s.id.is_empty() { s.id = response_id(root) }
+    if s.created == 0 { s.created = creation_time(root) }
+}
+
+priv fn chat_deltas(mut s: Stream, root: Node) {
+    stream_meta(mut s, root)
+    let choices = root.get("choices")
+    for i in 0..choices.count() {
+        let choice = choices.at(i)
+        let index = choice_index(choice, i)
+        let delta = choice.either("delta", "message")
+        let reasoning = delta.either("reasoning_content", "reasoning")
+        if reasoning.string() || reasoning.array() {
+            accept_block(mut s, index, Block { kind: "thinking", text: joined_text(reasoning, "") })
+        }
+        let blocks: Vec<Block> = []
+        read_parts(mut blocks, delta.get("content"), "chat")
+        if delta.get("refusal").string() { blocks.push(Block { kind: "refusal", text: delta.text("refusal") }) }
+        if choice.get("text").string() { blocks.push(Block { kind: "text", text: choice.text("text") }) }
+        for b in move blocks { accept_block(mut s, index, move b) }
+        let calls = delta.get("tool_calls")
+        let legacy = delta.get("function_call")
+        let count = if legacy.object() { 1u64 } else { calls.count() }
+        for j in 0..count {
+            let call = if legacy.object() { legacy } else { calls.at(j) }
+            let f = if legacy.object() { legacy } else { call.get("function") }
+            let args = f.get("arguments")
+            let b = Block {
+                kind: "call", id: call.text("id"), index: choice_index(call, j),
+                name: f.text("name"), text: args.as_text(), signature: signature(call),
+            }
+            accept_block(mut s, index, move b)
+        }
+        set_reason(mut s, index, choice.text("finish_reason"))
+    }
+}
+
+priv fn gemini_deltas(mut s: Stream, root: Node) {
+    stream_meta(mut s, root)
+    let candidates = root.get("candidates")
+    for i in 0..candidates.count() {
+        let item = candidates.at(i)
+        let index = choice_index(item, i)
+        let row = reserve_flow(mut s, index)
+        if s.done { return }
+        let parts = item.get("content").get("parts")
+        for j in 0..parts.count() {
+            if read_gemini_part(parts.at(j)) is .Some(b) {
+                if b.kind == "call" { b.index = s.rows[row].calls.len() }
+                accept_block(mut s, index, move b)
+            } else if s.native && parts.at(j).object() {
+                // Unknown Gemini extensions can themselves carry output.
+                s.semantic = true
+            }
+        }
+        set_reason(mut s, index, item.either("finishReason", "finish_reason").value())
+    }
+    if root.get("promptFeedback").get("blockReason").exists() {
+        set_reason(mut s, 0, "content_filter")
+    }
+}
+
+priv fn claude_deltas(mut s: Stream, root: Node, kind: str) -> bool {
+    let index = choice_index(root, 0)
+    if kind == "message_start" {
+        let message = root.get("message")
+        stream_meta(mut s, message)
+        let blocks = read_message(message, "claude")
+        index_calls(mut blocks)
+        for b in move blocks { accept_block(mut s, 0, move b) }
+    } else if kind == "content_block_start" {
+        if read_part(root.get("content_block"), "claude") is .Some(block) {
+            if block.kind == "call" {
+                block.index = index
+                if block.text == "{}" { block.text = "" }
+            }
+            accept_block(mut s, 0, move block)
+        } else if s.native { s.semantic = true }
+    } else if kind == "content_block_delta" {
+        let delta = root.get("delta")
+        let subtype = delta.text("type")
+        if subtype == "input_json_delta" {
+            accept_block(mut s, 0, Block { kind: "call", index, text: delta.text("partial_json") })
+        } else if subtype == "thinking_delta" {
+            accept_block(mut s, 0, Block { kind: "thinking", text: delta.text("thinking") })
+        } else if subtype == "signature_delta" {
+            if s.collect { accept_block(mut s, 0, Block { kind: "thinking", signature: delta.text("signature") }) }
+        } else if delta.get("text").string() {
+            accept_block(mut s, 0, Block { kind: "text", text: delta.text("text") })
+        }
+    } else if kind == "message_delta" {
+        set_reason(mut s, 0, root.get("delta").text("stop_reason"))
+    }
+    kind == "message_stop"
+}
+
+priv fn seen_output(mut s: Stream, index: u64) {
+    if !s.seen_items.contains(index) {
+        if s.seen_items.len() >= 4096 { fail_stream(mut s, 502); return }
+        s.seen_items.push(index)
+    }
+}
+
+priv fn response_call_present(s: Stream, index: u64, require_text: bool) -> bool {
+    if s.rows.is_empty() { return false }
+    if require_text && s.rows[0].argument_deltas.contains(index) { return true }
+    for call in s.rows[0].calls {
+        if call.index == index { return !require_text || !call.text.is_empty() }
+    }
+    false
+}
+
+priv fn responses_deltas(mut s: Stream, root: Node, kind: str) -> bool {
+    let response = root.get("response")
+    stream_meta(mut s, response)
+    let index = std.num.max(0i64, root.get("output_index").integer()).to_u64()
+    if kind == "response.output_item.added" || kind == "response.output_item.done" {
+        let item = root.get("item")
+        let item_type = item.text("type")
+        if item_type == "function_call" || item_type == "custom_tool_call" {
+            let exists = response_call_present(s, index, false)
+            let args = item.either("arguments", "input").as_text()
+            if !exists {
+                accept_block(mut s, 0, Block {
+                    kind: "call", id: item.either("call_id", "id").value(),
+                    name: item.text("name"), text: args, index, signature: signature(item),
+                })
+            } else if !args.is_empty() && !response_call_present(s, index, true) {
+                accept_block(mut s, 0, Block { kind: "call", index, text: args })
+            }
+            seen_output(mut s, index)
+        } else if !s.seen_items.contains(index) {
+            let turn = read_turn(item, "responses")
+            for b in move turn.blocks {
+                if meaningful(b) { seen_output(mut s, index); accept_block(mut s, 0, move b) }
+            }
+            if s.native && item_type != "reasoning" && item_type != "message" { s.semantic = true }
+        }
+    } else if kind == "response.function_call_arguments.delta" || kind == "response.custom_tool_call_input.delta" {
+        accept_block(mut s, 0, Block { kind: "call", index, text: root.text("delta") })
+        seen_output(mut s, index)
+    } else if kind == "response.function_call_arguments.done" || kind == "response.custom_tool_call_input.done" {
+        if !response_call_present(s, index, true) {
+            accept_block(mut s, 0, Block { kind: "call", index, text: root.either("arguments", "input").as_text() })
+        }
+        seen_output(mut s, index)
+    } else if kind == "response.output_text.delta" || kind == "response.refusal.delta"
+        || kind == "response.reasoning_summary_text.delta" || kind == "response.reasoning_text.delta"
+        || kind == "response.reasoning.delta" {
+        let tag = if kind == "response.output_text.delta" { "text" }
+            else if kind == "response.refusal.delta" { "refusal" } else { "thinking" }
+        let text = root.text("delta")
+        if !text.is_empty() {
+            seen_output(mut s, index)
+            accept_block(mut s, 0, Block { kind: tag, text })
+        }
+    } else if kind == "response.output_text.done" || kind == "response.refusal.done"
+        || kind == "response.reasoning_summary_text.done" {
+        if !s.seen_items.contains(index) {
+            let tag = if kind == "response.output_text.done" { "text" }
+                else if kind == "response.refusal.done" { "refusal" } else { "thinking" }
+            seen_output(mut s, index)
+            accept_block(mut s, 0, Block { kind: tag, text: root.either("text", "refusal").value() })
+        }
+    } else if kind == "response.completed" || kind == "response.incomplete" {
+        if s.collect && !s.legacy_thinking && s.target == "responses" && response.get("output").array() {
+            s.terminal_body = alias_reply(response, "responses", s.model, true).encode()
+        }
+        if !s.semantic {
+            let blocks = read_response_output(response)
+            for b in move blocks { accept_block(mut s, 0, move b) }
+        }
+        set_reason(mut s, 0, fallback(response.get("incomplete_details").text("reason"), "stop"))
+        return true
+    }
+    false
+}
+
+priv fn decode_event(mut s: Stream, root: Node, kind: str) -> bool {
+    if s.source == "chat" { chat_deltas(mut s, root) }
+    else if s.source == "gemini" { gemini_deltas(mut s, root) }
+    else if s.source == "claude" { return claude_deltas(mut s, root, kind) }
+    else if s.source == "responses" { return responses_deltas(mut s, root, kind) }
+    false
+}

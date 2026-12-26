@@ -1,0 +1,9 @@
+# Exercise the exact executable and libraries shipped in the gateway image.
+# The production Dockerfile has no dependency on this test-only stage.
+ARG IMAGE=zoaholic-blood:test
+FROM node:22-trixie-slim AS client
+FROM ${IMAGE}
+COPY --from=client /usr/local/bin/node /usr/local/bin/node
+COPY tests/ /app/tests/
+ENV ZOAHOLIC_BIN=/app/zoaholic
+ENTRYPOINT ["/app/tests/run-http.sh"]

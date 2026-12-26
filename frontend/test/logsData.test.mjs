@@ -39,6 +39,8 @@ assert.equal(metrics({ success: false, retry_count: 1 }).retries, 0);
 assert.equal(metrics({ success: false, retry_count: 2 }).retries, 1);
 assert.equal(metrics({ success: true, retry_count: 2 }).retries, 2);
 assert.equal(metrics({ first_response_time: null }).speed, '—');
+assert.equal(metrics({ success: true, prompt_tokens: 2, prompt_price: 3, cost: 0.0123 }).cost, '$0.0123');
+assert.equal(metrics({ success: true, prompt_tokens: 2, prompt_price: 3, cost: 0 }).cost, '—');
 assert.deepEqual(metrics({ success: true, prompt_tokens: 100, cached_tokens: 30, completion_tokens: 50, process_time: 2.5,
   first_response_time: 0.5, prompt_price: 1, completion_price: 4 }),
 { retries: 0, input: 100, cached: 30, output: 50, uncached: 70, hitRate: '30.0%', speed: '25.0 t/s', speedClass: 'lg-neutral', cost: '$0.000300' });

@@ -1,0 +1,28 @@
+namespace zoaholic.dialect
+
+priv fn context(source: str, target: str, model: str) -> Context {
+    Context { source: source.clone(), target: target.clone(), model: model.clone() }
+}
+
+priv fn request(body: str, source: str, target: str, model: str, stream: bool) -> Option<str> {
+    request_with(body, context(source, target, model), stream)
+}
+
+priv fn response(body: str, source: str, target: str, model: str) -> Option<str> {
+    response_with(body, context(source, target, model))
+}
+
+priv fn stream_json(body: str, source: str, target: str, model: str) -> Option<str> {
+    stream_json_with(body, context(source, target, model))
+}
+
+priv fn stream(source: str, target: str, model: str) -> Stream {
+    stream_with(context(source, target, model))
+}
+
+priv fn aggregate(body: str, source: str, target: str, model: str) -> Option<str> {
+    let s = collector(context(source, target, model))
+    let _ = s.feed_bytes(body)
+    let _ = s.finish()
+    s.assembled()
+}

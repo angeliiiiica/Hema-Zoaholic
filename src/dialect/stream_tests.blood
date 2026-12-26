@@ -1,0 +1,245 @@
+namespace zoaholic.dialect
+
+test "auxiliary native events preserve their name and alias while respecting error boundaries" {
+    let ctx = Context { source: "passthrough", target: "passthrough", model: "alias" }
+    let stream = stream_with(ctx)
+    let first = stream.feed_bytes("event: item\ndata: {\"model\":\"internal\",\"item\":7}\n\n")
+    assert first.starts_with("event: item\n") && first.contains("alias") && !first.contains("internal")
+    assert stream.finish().is_empty() && stream.done && !stream.failed
+    let failed = stream_with(ctx)
+    let error = failed.feed_bytes("event: error\ndata: {\"message\":\"sensitive\"}\n\n")
+    assert failed.failed && !error.contains("sensitive")
+}
+
+priv fn every_byte(wire: str, source: str, target: str) -> str {
+    let s = stream(source, target, "display")
+    let bytes: [u8] = wire
+    let result = ""
+    for i in 0..bytes.len() { result.push(s.feed_bytes(bytes[i..i + 1])) }
+    result.push(s.finish())
+    assert s.done && !s.failed
+    assert s.finish().is_empty()
+    result
+}
+
+priv fn event_values(wire: str) -> Vec<std.json.Value> {
+    let values: Vec<std.json.Value> = []
+    for line in wire.lines() {
+        if line.starts_with("data: ") && !line.contains("[DONE]") {
+            let parsed = parse_json(line[6..line.len()])
+            assert parsed.is_object()
+            values.push(parsed)
+        }
+    }
+    values
+}
+
+test "JSON to SSE and back across all sixteen dialect pairs" {
+    for fixture in samples() {
+        let wire = stream_json(fixture.1, fixture.0, fixture.0, "origin") ?? ""
+        assert wire.contains("result")
+        for target in ["chat", "gemini", "claude", "responses"] {
+            let translated = every_byte(wire, fixture.0, target)
+            assert !translated.contains("origin")
+            assert translated.contains("display")
+            assert translated.contains("result") && translated.contains("solve")
+            let body = aggregate(translated, target, target, "display") ?? ""
+            assert !body.is_empty()
+            assert usage(body, target) == Usage { input: 3, output: 2, total: 5 }
+            let parsed = parse_json(body)
+            let .Some(reply) = read_reply(node(parsed), target) else { assert false; return }
+            assert reply.choices[0].reason == "tool_calls"
+            let blocks = reply.choices[0].blocks
+            assert blocks.len() == 3
+            assert blocks[0].kind == "thinking" && blocks[0].text == "plan"
+            assert blocks[1].kind == "text" && blocks[1].text == "result"
+            assert blocks[2].kind == "call" && blocks[2].text == r#"{"n":1}"#
+        }
+    }
+}
+
+test "stream UTF-8, CRLF and multiline data may split at every byte" {
+    let first = "data: {\"model\":\"internal\",\"choices\":[\r\ndata: {\"delta\":{\"content\":\"汉字☀\"}}]}\r\n\r\n"
+    let last = "data: [DONE]"
+    let baseline = every_byte("$first$last", "chat", "claude")
+    assert baseline.contains("汉字☀")
+    assert baseline.contains("message_start") && baseline.contains("message_stop")
+    assert !baseline.contains("internal")
+    let s = stream("chat", "claude", "display")
+    assert s.feed_bytes(first).contains("汉字☀")
+    assert s.semantic && !s.done
+    assert s.feed_bytes(last).is_empty()
+    assert s.finish().contains("message_stop")
+    let bad = stream("chat", "chat", "x")
+    let bytes: Vec<u8> = [255, 10, 10]
+    assert bad.feed_bytes(bytes).contains("error")
+    assert bad.failed
+}
+
+test "stream handles mixed reasoning, text and parallel function fragments" {
+    let wire = """
+data: {"id":"a","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":[{"text":"plan"}],"content":"hello","tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"one","arguments":"{"}},{"index":1,"id":"b","type":"function","function":{"name":"two","arguments":"{"}}]}}]}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\\\"n\\\":2}"}},{"index":0,"function":{"arguments":"\\\"n\\\":1}"}}]},"finish_reason":"tool_calls"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":3}}
+
+data: [DONE]
+
+"""
+    for target in ["gemini", "claude", "responses"] {
+        let converted = every_byte(wire, "chat", target)
+        let body = aggregate(converted, target, "chat", "display") ?? ""
+        let parsed = parse_json(body)
+        let msg = node(parsed).get("choices").at(0).get("message")
+        assert msg.text("content") == "hello" && msg.text("reasoning_content") == "plan"
+        let calls = msg.get("tool_calls")
+        assert calls.count() == 2
+        assert calls.at(0).get("function").text("arguments") == r#"{"n":1}"#
+        assert calls.at(1).get("function").text("arguments") == r#"{"n":2}"#
+        assert usage(body, "chat").total == 12
+    }
+}
+
+test "native SSE waits for real content, preserves metadata and rewrites envelope models" {
+    let s = stream("claude", "claude", "public")
+    let start = "event: message_start\r\nid: abc\r\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"private\",\"usage\":{\"input_tokens\":8,\"cache_read_input_tokens\":3}}}\r\n\r\n"
+    assert s.feed_bytes(start).is_empty()
+    assert !s.semantic && !s.failed
+    let delta = "event: content_block_delta\rdata:{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\r\r"
+    let output = s.feed_bytes(delta)
+    assert s.semantic && !s.failed
+    assert output.contains("public") && output.contains("id: abc") && output.contains("ok")
+    assert !output.contains("private")
+    let stop = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":6}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
+    assert s.feed_bytes(stop).contains("message_stop")
+    assert s.done && s.usage.input == 11 && s.usage.output == 6 && s.usage.total == 17
+}
+
+test "stream errors fail once before or after semantic output without leaking raw data" {
+    let early = stream("responses", "responses", "alias")
+    assert early.feed_bytes("data: {\"type\":\"response.created\",\"response\":{\"model\":\"provider\"}}\n\n").is_empty()
+    let error = "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"private detail\"}}}\n\n"
+    let result = early.feed_bytes(error)
+    assert !early.semantic && early.failed && early.done
+    assert early.status == 429
+    assert result.contains("error") && !result.contains("private detail") && !result.contains("provider")
+    assert early.abort(500).is_empty() && early.finish().is_empty()
+    let late = stream("gemini", "chat", "alias")
+    assert late.feed_bytes("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]}}]}\n\n").contains("ok")
+    assert late.semantic && !late.failed
+    let failure = late.feed_bytes("data: {\"error\":{\"status\":\"UNAVAILABLE\"}}\n\n")
+    assert late.failed && late.status == 503 && failure.contains("error")
+    assert !failure.contains("[DONE]") && late.finish().is_empty()
+    assert aggregate("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n", "chat", "claude", "alias").is_none()
+}
+
+test "Responses stream sequence and final snapshot match the streamed items" {
+    let sample = samples()
+    let wire = stream_json(sample[0].1, "chat", "responses", "alias") ?? ""
+    let events = event_values(wire)
+    assert events.len() >= 12
+    for i in 0..events.len() { assert node(events[i]).get("sequence_number").integer() == i.to_i64() }
+    assert node(events[0]).text("type") == "response.created"
+    assert node(events[1]).text("type") == "response.in_progress"
+    let last = node(events[events.len() - 1])
+    assert last.text("type") == "response.completed"
+    let output = last.get("response").get("output")
+    assert output.count() == 3
+    assert output.at(0).text("type") == "reasoning"
+    assert output.at(1).text("type") == "message"
+    assert output.at(2).text("type") == "function_call"
+}
+
+test "request-scoped fallback identifiers stay constant across generated frames" {
+    let ctx = Context { source: "claude", target: "chat", model: "alias", id: "request-id", created: 123 }
+    let body = r#"{"content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn"}"#
+    let reply = parse_json(response_with(body, ctx) ?? "")
+    assert node(reply).text("id") == "request-id"
+    assert node(reply).get("created").integer() == 123
+    let wire = stream_json_with(body, ctx) ?? ""
+    let frames = event_values(wire)
+    assert frames.len() >= 3
+    for frame in frames {
+        assert node(frame).text("id") == "request-id"
+        assert node(frame).get("created").integer() == 123
+    }
+    let supplied = r#"{"id":"upstream","created":234,"content":[{"type":"text","text":"hello"}]}"#
+    let native = parse_json(response_with(supplied, ctx) ?? "")
+    assert node(native).text("id") == "upstream" && node(native).get("created").integer() == 234
+}
+
+test "the first streaming function emits argument fragments before the call ends" {
+    let start = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"lookup","arguments":"{"}}]}}]}"#
+    let end = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}"#
+    for target in ["claude", "responses"] {
+        let s = stream("chat", target, "alias")
+        let first = s.feed_bytes("$start\n\n")
+        assert first.contains("lookup")
+        assert first.contains("input_json_delta") || first.contains("response.function_call_arguments.delta")
+        assert !s.done
+        let output = first
+        output.push(s.feed_bytes("$end\n\ndata: [DONE]\n\n"))
+        assert s.done
+        let body = parse_json(aggregate(output, target, "chat", "alias") ?? "")
+        let calls = node(body).get("choices").at(0).get("message").get("tool_calls")
+        assert calls.count() == 1 && calls.at(0).get("function").text("arguments") == "{}"
+    }
+}
+
+test "synthetic native streams preserve provider-specific reply fields" {
+    let chat = r#"{"id":"x","model":"origin","system_fingerprint":"abc","choices":[{"message":{"role":"assistant","content":"ok","annotations":[{"type":"custom"}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"extra_count":5}}"#
+    let c = stream_json(chat, "chat", "chat", "display") ?? ""
+    assert c.contains("system_fingerprint") && c.contains("extra_count") && c.contains("annotations")
+    assert c.contains("display") && !c.contains("origin")
+    let claude = r#"{"model":"origin","content":[{"type":"thinking","thinking":"explain","signature":"signed"},{"type":"redacted_thinking","data":"encoded"}],"usage":{"input_tokens":2,"output_tokens":3},"stop_reason":"end_turn"}"#
+    let a = stream_json(claude, "claude", "claude", "display") ?? ""
+    assert a.contains("signature_delta") && a.contains("signed") && a.contains("redacted_thinking")
+    let gemini = r#"{"modelVersion":"origin","candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP","groundingMetadata":{"custom":"value"}}]}"#
+    let g = stream_json(gemini, "gemini", "gemini", "display") ?? ""
+    assert g.contains("groundingMetadata") && g.contains("display") && !g.contains("origin")
+    let responses = r#"{"id":"a","model":"origin","status":"completed","output":[{"id":"item1","type":"message","role":"assistant","content":[{"type":"output_text","text":"first"},{"type":"output_text","text":"second","annotations":[{"type":"custom"}]}]},{"id":"item2","type":"web_search_call","status":"completed"}]}"#
+    let r = stream_json(responses, "responses", "responses", "display") ?? ""
+    assert r.contains("web_search_call") && r.contains("annotations")
+    assert r.contains(r#""content_index":1"#) && r.contains(r#""item_id":"item1""#)
+    let rebuilt = aggregate(r, "responses", "responses", "display") ?? ""
+    assert rebuilt.contains("web_search_call") && rebuilt.contains("annotations")
+    assert rebuilt.contains("display") && !rebuilt.contains("origin")
+}
+
+test "collector commits a Responses terminal event without waiting for EOF" {
+    let ctx = Context { source: "responses", target: "chat", model: "alias" }
+    let s = collector(ctx)
+    assert s.assembled().is_none()
+    let event = r#"data: {"type":"response.output_text.delta","delta":"ok"}"#
+    assert s.feed_bytes("$event\n\n").is_empty()
+    assert !s.done && s.semantic
+    let last = r#"data: {"type":"response.completed","response":{"output":[],"usage":{"input_tokens":9,"output_tokens":3}}}"#
+    assert s.feed_bytes("$last\n\n").is_empty()
+    assert s.done && !s.failed && s.usage.total == 12
+    let result = parse_json(s.assembled() ?? "")
+    assert node(result).get("choices").at(0).get("message").text("content") == "ok"
+    let error = collector(ctx)
+    let failure = r#"data: {"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded"}}}"#
+    assert error.feed_bytes("$failure\n\n").is_empty()
+    assert error.done && error.failed && error.status == 429 && error.assembled().is_none()
+}
+
+test "empty Claude tool input stays a complete empty object without argument deltas" {
+    let wire = """
+data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"a","name":"noop","input":{}}}
+
+data: {"type":"content_block_stop","index":1}
+
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}
+
+data: {"type":"message_stop"}
+
+"""
+    for target in ["chat", "gemini", "responses"] {
+        let bytes = every_byte(wire, "claude", target)
+        let body = parse_json(aggregate(bytes, target, "chat", "display") ?? "")
+        let call = node(body).get("choices").at(0).get("message").get("tool_calls").at(0)
+        assert call.get("function").text("arguments") == "{}"
+    }
+}

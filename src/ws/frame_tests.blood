@@ -1,0 +1,106 @@
+namespace zoaholic.ws
+
+priv fn masked(fin: bool, opcode: u8, data: [u8]) -> std.bytes.Bytes {
+    http.ws_encode_frame(fin, opcode, data, .Some([17u8, 23u8, 42u8, 61u8]))
+}
+
+priv fn close_code(reply: std.bytes.Bytes) -> u16 {
+    let .Frame { frame, .. } = http.ws_decode_frame(reply, 125) else { return 0 }
+    if frame.opcode != 8 || frame.masked || frame.payload.len() < 2 { return 0 }
+    std.bytes.load_u16_be(frame.payload, 0)
+}
+
+test "fragmented message can split a codepoint and interleave a ping" {
+    let s = session()
+    let reply = std.bytes.Bytes.new()
+    let text: [u8] = "甲乙"
+    let input = masked(false, 1, text[0..2])
+    input.push_bytes(masked(true, 9, "test"))
+    input.push_bytes(masked(true, 0, text[2..text.len]))
+    assert s.consume(mut input, mut reply, 6)
+    assert s.partial() && s.queued.is_none()
+    assert s.consume(mut input, mut reply, 6)
+    let .Frame { frame, .. } = http.ws_decode_frame(reply, 125) else { assert false; return }
+    assert frame.opcode == 10 && !frame.masked && frame.fin
+    assert std.text.from_utf8(frame.payload)? == "test"
+    assert s.consume(mut input, mut reply, 6)
+    assert !s.partial() && s.queued == .Some("甲乙")
+    assert input.is_empty()
+}
+
+test "masked text frames accept every byte split and backpressure another message" {
+    let s = session()
+    let reply = std.bytes.Bytes.new()
+    let frame = masked(true, 1, "first")
+    let input = std.bytes.Bytes.new()
+    for i in 0..frame.len() {
+        input.push_byte(frame.view_of()[i])
+        let complete = s.consume(mut input, mut reply, 16)
+        assert complete == (i + 1 == frame.len())
+    }
+    assert s.queued == .Some("first")
+    input.push_bytes(masked(true, 1, "second"))
+    assert !s.readable(input)
+    assert !s.consume(mut input, mut reply, 16)
+    s.queued = .None
+    assert s.consume(mut input, mut reply, 16)
+    assert s.queued == .Some("second")
+}
+
+test "bad frame ordering, invalid UTF-8 and size violations close once" {
+    let invalid: Vec<u8> = [255, 254]
+    let cases: Vec<(std.bytes.Bytes, u16)> = [
+        (http.ws_encode_frame(true, 1, "unmasked", .None), 1002),
+        (masked(true, 0, "unexpected"), 1002),
+        (masked(false, 9, "control"), 1002),
+        (masked(true, 2, "binary"), 1003),
+        (masked(true, 1, invalid), 1007),
+        (masked(true, 1, "beyond the limit"), 1009),
+    ]
+    for pair in move cases {
+        let s = session()
+        let input = pair.0
+        let reply = std.bytes.Bytes.new()
+        assert !s.consume(mut input, mut reply, 12)
+        assert s.closing && close_code(reply) == pair.1
+        let sent = reply.len()
+        s.close(mut reply, 1002)
+        assert reply.len() == sent
+    }
+    let s = session()
+    let reply = std.bytes.Bytes.new()
+    let input = masked(false, 1, "first")
+    input.push_bytes(masked(true, 0, "next"))
+    assert s.consume(mut input, mut reply, 8)
+    assert !s.consume(mut input, mut reply, 8)
+    assert close_code(reply) == 1009
+}
+
+test "response.create enforces JSON identity and always requests streaming" {
+    for invalid in ["bad", "null", "[]", "{}", r#"{"type":"ping","model":"x"}"#,
+        r#"{"type":"response.create","model":"x","model":"y"}"#,
+        r#"{"type":"response.create","model":""}"#] {
+        assert request(invalid).is_err()
+    }
+    let raw = r#"{"type":"response.create","model":"m","input":"a","stream":false,"previous_response_id":"previous"}"#
+    let .Ok(body) = request(raw) else { assert false; return }
+    assert zoaholic.json.get(body, "type").is_empty()
+    assert zoaholic.json.flag(body, "stream", false)
+    assert zoaholic.json.text(body, "previous_response_id") == "previous"
+}
+
+test "each SSE JSON payload becomes exactly one unmasked WebSocket event" {
+    let output = std.bytes.Bytes.new()
+    let wire = "event: response.created\ndata: {\"type\":\"response.created\"}\n\n: heartbeat\n\ndata: {\"type\":\"error\",\"status\":503}\n\ndata: [DONE]\n\n"
+    events(mut output, wire)
+    let .Frame { frame, consumed } = http.ws_decode_frame(output, 4096) else { assert false; return }
+    assert frame.fin && frame.opcode == 1 && !frame.masked
+    assert std.text.from_utf8(frame.payload)? == r#"{"type":"response.created"}"#
+    output.consume(consumed)
+    let .Frame { frame: second, consumed: size } = http.ws_decode_frame(output, 4096) else { assert false; return }
+    assert output.len() == size
+    let error = std.text.from_utf8(second.payload)?
+    assert zoaholic.json.integer(error, "status", 0) == 503
+    assert zoaholic.json.text(error, "type") == "error"
+    assert zoaholic.json.text(zoaholic.json.get(error, "error"), "type") == "api_error"
+}

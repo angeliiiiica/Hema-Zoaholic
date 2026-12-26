@@ -1,0 +1,62 @@
+namespace zoaholic.dialect
+
+// Only rewrite function declarations that actually need the OpenAPI
+// compatibility conversion. Native JSON Schema, built-in tools and unknown
+// extension fields remain untouched.
+priv fn needs_openapi(n: Node, depth: u64) -> bool {
+    if !n.object() { return false }
+    if depth > 40 || n.get("type").array() || n.get("items").array() { return true }
+    for key in ["const", "$$ref", "$$defs", "definitions", "oneOf", "allOf", "additionalProperties", "prefixItems"] {
+        if n.get(key).present() { return true }
+    }
+    let variants = n.get("anyOf")
+    for i in 0..variants.count() {
+        if variants.at(i).text("type") == "null" || needs_openapi(variants.at(i), depth + 1) { return true }
+    }
+    if needs_openapi(n.get("items"), depth + 1) { return true }
+    let properties = n.get("properties")
+    if properties.raw is .Some(raw) {
+        if raw is .Object { values, .. } {
+            for i in 0..values.len() {
+                if needs_openapi(node(values.get(i)), depth + 1) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn native_gemini(root: Node) -> std.json.Value {
+    let tools = root.get("tools")
+    if !tools.array() { return patch(root, ["model", "stream"], []) }
+    let groups: Vec<std.json.Value> = []
+    for i in 0..tools.count() {
+        let group = tools.at(i)
+        let key = if group.get("functionDeclarations").array() { "functionDeclarations" } else { "function_declarations" }
+        let functions = group.get(key)
+        if !functions.array() { groups.push(group.json()); continue }
+        let items: Vec<std.json.Value> = []
+        for j in 0..functions.count() {
+            let item = functions.at(j)
+            let params = item.get("parameters")
+            if needs_openapi(params, 0) {
+                let cleaned = gemini_schema(params)
+                if cleaned.is_null() { return .Null }
+                items.push(patch(item, [], [("parameters", cleaned)]))
+            } else { items.push(item.json()) }
+        }
+        groups.push(patch(group, [], [(key, list(move items))]))
+    }
+    patch(root, ["model", "stream"], [("tools", list(move groups))])
+}
+
+test "Gemini native declarations normalize only incompatible OpenAPI parameters" {
+    let input = r#"{"contents":[{"parts":[{"text":"run"}]}],"tools":[{"googleSearch":{}},{"functionDeclarations":[{"name":"one","parameters":{"type":"object","properties":{"select":{"anyOf":[{"const":"yes"},{"const":"no"}]}}}},{"name":"two","parametersJsonSchema":{"const":"keep"}},{"name":"three","parameters":{"type":"OBJECT","custom":"untouched"}}]}]}"#
+    let result = parse_json(request_with(input, Context { source: "gemini", target: "gemini", model: "public" }, false) ?? "")
+    let tools = node(result).get("tools")
+    assert tools.at(0).get("googleSearch").object()
+    let functions = tools.at(1).get("functionDeclarations")
+    let choices = functions.at(0).get("parameters").get("properties").get("select").get("enum")
+    assert choices.count() == 2 && choices.at(0).value() == "yes"
+    assert functions.at(1).get("parametersJsonSchema").text("const") == "keep"
+    assert functions.at(2).get("parameters").text("custom") == "untouched"
+}

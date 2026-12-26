@@ -1,0 +1,433 @@
+namespace zoaholic.admin
+
+/// Browser-facing configuration only stores account handles. The host
+/// persists this separate account document in the same SQLite transaction.
+/// A provider and its engine must both match before a token can be used.
+priv fn oauth_error(code: i32, message: str) -> Reply {
+    let text = zoaholic.json.quote(message)
+    Reply { status: code, body: "{\"error\":$text,\"detail\":$text}" }
+}
+
+priv fn provider_name_valid(value: str) -> bool {
+    !value.is_empty() && value.len() <= 512 && !contains_control(value) &&
+        value != "__proto__" && value != "constructor" && value != "prototype"
+}
+
+priv fn account_id_valid(value: str) -> bool {
+    if !provider_name_valid(value) || value.starts_with("!") || value.starts_with("static:") ||
+       value.starts_with("oauth:") || value == "." || value == ".." || value == "*" { return false }
+    for bad in ["/", "\\", "#", "?"] { if value.contains(bad) { return false } }
+    true
+}
+
+priv fn provider_for(config: str, name: str) -> str {
+    for row in zoaholic.json.items(zoaholic.json.get(config, "providers")) {
+        if zoaholic.json.text(row, "provider") == name { return row.clone() }
+    }
+    ""
+}
+
+priv fn account_status(record: str, now: i64) -> str {
+    let status = zoaholic.json.text(record, "status")
+    if status == "disabled" || status == "error" { return status }
+    let expiry = zoaholic.json.integer(record, "expires_at", LAST_SECOND)
+    if zoaholic.json.text(record, "access_token").is_empty() || expiry <= now {
+        if !zoaholic.json.text(record, "refresh_token").is_empty() { return "needs_refresh" }
+        return "expired"
+    }
+    "active"
+}
+
+priv fn account_listing(records: str, now: i64) -> str {
+    let fields: Vec<zoaholic.json.Field> = []
+    for account in zoaholic.json.fields(records) {
+        let record = account.value
+        if !account_id_valid(account.key) || !zoaholic.routing.oauth_engine(zoaholic.json.text(record, "type")) { continue }
+        let writer = std.json.Writer.new()
+        writer.begin_object()
+        writer.field_str("type", zoaholic.json.text(record, "type"))
+        writer.field_str("status", account_status(record, now))
+        writer.field_bool("has_access_token", !zoaholic.json.text(record, "access_token").is_empty())
+        writer.field_bool("has_refresh_token", !zoaholic.json.text(record, "refresh_token").is_empty())
+        let expires = zoaholic.json.integer(record, "expires_at", 0)
+        if expires > 0 { writer.field_i64("expires_at", expires) }
+        let errors = zoaholic.json.integer(record, "error_count", 0)
+        writer.field_i64("error_count", errors)
+        writer.end_object()
+        fields.push(zoaholic.json.Field { key: account.key.clone(), value: writer.finish() })
+    }
+    zoaholic.json.object(fields)
+}
+
+priv fn list_accounts(request: Request) -> Reply {
+    let name = param(request.query, "provider").trim()
+    if !zoaholic.json.get(request.query, "provider").is_empty() {
+        if !provider_name_valid(name) { return oauth_error(400, "provider is required") }
+        return ok(account_listing(zoaholic.json.get(request.oauth, name), request.now))
+    }
+    let channels: Vec<zoaholic.json.Field> = []
+    for entry in zoaholic.json.fields(request.oauth) {
+        if !provider_name_valid(entry.key) { continue }
+        channels.push(zoaholic.json.Field { key: entry.key.clone(), value: account_listing(entry.value, request.now) })
+    }
+    ok(zoaholic.json.object(channels))
+}
+
+priv fn oauth_expiry(input: str, now: i64) -> Option<i64> {
+    let raw = fallback(param(input, "expires_at"), param(input, "expiry"))
+    if !raw.is_empty() { return parse_time(raw) }
+    if present(zoaholic.json.get(input, "expires_in")) {
+        let seconds = param_int(input, "expires_in", 0)
+        if seconds < 0 || seconds > LAST_SECOND - now { return .None }
+        return .Some(now + seconds)
+    }
+    .Some(0)
+}
+
+priv struct ImportRecord {
+    id: str = ""
+    data: str = ""
+    error: str = ""
+    skipped: bool = false
+}
+
+priv fn usable_secret(token: str) -> bool {
+    if token.is_empty() { return true }
+    if token.len() > 32768 || token == "***" || !std.text.is_ascii(token) { return false }
+    !token.contains(" ") && !token.contains(",") && !contains_control(token)
+}
+
+priv fn parse_account(entry: str, engine: str, now: i64) -> ImportRecord needs { zoaholic.security.Crypto } {
+    let input = entry.clone()
+    if entry.starts_with("\"") { input = zoaholic.json.set("{}", "refresh_token", entry) }
+    if !input.starts_with("{") || input.len() > 131072 { return ImportRecord { error: "Invalid account data" } }
+    let nested = fallback(zoaholic.json.get(input, "credentials"), zoaholic.json.get(input, "tokens"))
+    if nested.starts_with("{") { input = zoaholic.json.merge(input, nested) }
+    if present(zoaholic.json.get(input, "service_account_json")) || present(zoaholic.json.get(input, "private_key")) {
+        return ImportRecord { error: "Service account private keys are not supported" }
+    }
+    let access = zoaholic.json.text(input, "access_token").trim()
+    let refresh = zoaholic.json.text(input, "refresh_token").trim()
+    if access.is_empty() && refresh.is_empty() { return ImportRecord { error: "Missing token", skipped: true } }
+    if !usable_secret(access) || !usable_secret(refresh) { return ImportRecord { error: "Invalid token format" } }
+    let id = fallback(zoaholic.json.text(entry, "key_id"), zoaholic.json.text(entry, "name")).trim()
+    if id.is_empty() {
+        let suffix = zoaholic.security.random_token()
+        if suffix.len() < 20 { return ImportRecord { error: "Randomness unavailable" } }
+        id = "account_${suffix[0..20]}"
+    }
+    if !account_id_valid(id) || id == access || id == refresh {
+        return ImportRecord { error: "Invalid account identifier" }
+    }
+    let expires = oauth_expiry(input, now) ?? return ImportRecord { error: "Invalid expiry" }
+    let has_expiry = present(zoaholic.json.get(input, "expires_at")) || present(zoaholic.json.get(input, "expiry")) ||
+                     present(zoaholic.json.get(input, "expires_in"))
+    let stale = has_expiry && expires <= now
+    if stale && refresh.is_empty() { return ImportRecord { error: "Token expired", skipped: true } }
+    let needs_refresh = access.is_empty() || stale
+    if needs_refresh && zoaholic.oauth.issuer(engine).is_empty() {
+        return ImportRecord { error: "A valid access token is required for this engine" }
+    }
+    let token = std.json.Writer.new()
+    token.begin_object()
+    token.field_str("type", engine)
+    token.field_str("status", if needs_refresh { "needs_refresh" } else { "active" })
+    if !access.is_empty() { token.field_str("access_token", access) }
+    if !refresh.is_empty() { token.field_str("refresh_token", refresh) }
+    if has_expiry { token.field_i64("expires_at", expires) }
+    for field in ["account_id", "project_id", "organization_id", "plan"] {
+        let value = zoaholic.json.text(input, field).trim()
+        if field == "account_id" && value.is_empty() { value = zoaholic.json.text(input, "chatgpt_account_id").trim() }
+        if value.len() > 512 || contains_control(value) { return ImportRecord { error: "Invalid account metadata" } }
+        if !value.is_empty() { token.field_str(field, value) }
+    }
+    token.end_object()
+    ImportRecord { id, data: token.finish() }
+}
+
+priv fn records_map(raw: str) -> Map<str, str> {
+    let accounts = Map.new<str, str>()
+    for pair in move zoaholic.json.fields(raw) {
+        accounts.insert(move pair.key, move pair.value)
+    }
+    accounts
+}
+
+priv fn save_records(oauth: str, provider: str, accounts: Map<str, str>) -> str {
+    let values: Vec<zoaholic.json.Field> = []
+    for id in accounts.keys_view() {
+        values.push(zoaholic.json.Field { key: id.clone(), value: accounts.get(id) ?? "{}" })
+    }
+    if values.is_empty() { return zoaholic.json.remove(oauth, provider) }
+    zoaholic.json.set(oauth, provider, zoaholic.json.object(values))
+}
+
+priv fn oauth_refs(provider: str) -> Vec<str> {
+    let raw = zoaholic.json.get(provider, "api")
+    if !present(raw) { return [] }
+    if raw.starts_with("[") { return zoaholic.json.items(raw) }
+    [raw.clone()]
+}
+
+priv fn ref_name(value: str) -> str {
+    let name = zoaholic.json.unquote(value)
+    if value.starts_with("{") {
+        let pairs = zoaholic.json.fields(value)
+        if pairs.len() == 1 { name = pairs[0].key.clone() }
+    }
+    if name.starts_with("!") { name = std.text.strip_prefix(name, "!") ?? "" }
+    std.text.strip_prefix(name, "oauth:") ?? name.clone()
+}
+
+/// Preserve disabled markers, labels, order, and the string/list shape used
+/// by the channel editor when atomically renaming an account handle.
+priv fn renamed_ref(value: str, new_id: str) -> str {
+    let pairs = zoaholic.json.fields(value)
+    let old = if pairs.len() == 1 { pairs[0].key.clone() } else { zoaholic.json.unquote(value) }
+    let mut_name = new_id.clone()
+    if old.starts_with("oauth:") || old.starts_with("!oauth:") { mut_name = "oauth:$mut_name" }
+    if old.starts_with("!") { mut_name = "!$mut_name" }
+    if pairs.len() == 1 { return zoaholic.json.set("{}", mut_name, pairs[0].value) }
+    zoaholic.json.quote(mut_name)
+}
+
+priv struct AccountChange {
+    provider: str
+    add: Vec<str> = []
+    old_id: str = ""
+    new_id: str = ""
+}
+
+priv fn change_refs(config: str, change: AccountChange, move result: Reply) -> Reply {
+    let providers = zoaholic.json.items(zoaholic.json.get(config, "providers"))
+    let index = provider_index(providers, change.provider)
+    if index == providers.len() { return result }
+    let original = zoaholic.json.get(providers[index], "api")
+    let refs = oauth_refs(providers[index])
+    let names = Set.new<str>()
+    let items: Vec<str> = []
+    let changed = false
+    for item in refs {
+        let name = ref_name(item)
+        if !change.old_id.is_empty() && name == change.old_id {
+            changed = true
+            if !change.new_id.is_empty() { items.push(renamed_ref(item, change.new_id)) }
+            continue
+        }
+        if !change.new_id.is_empty() && name == change.new_id { return oauth_error(409, "Account identifier already in use") }
+        let _ = names.insert(move name)
+        items.push(item.clone())
+    }
+    for id in change.add {
+        if !names.insert(id.clone()) { continue }
+        items.push(zoaholic.json.quote(id))
+        changed = true
+    }
+    if !changed { return result }
+    let value = if items.len() == 1 && !original.starts_with("[") { items[0].clone() } else { zoaholic.json.array(items) }
+    let provider = zoaholic.json.set(providers[index], "api", value)
+    providers[index] = move provider
+    let candidate = zoaholic.json.set(config, "providers", zoaholic.json.array(providers))
+    save_candidate(candidate, move result)
+}
+
+priv fn batch_entries(body: str) -> Vec<str> {
+    let raw = zoaholic.json.get(body, "data")
+    if raw.starts_with("[") { return zoaholic.json.items(raw) }
+    let nested = zoaholic.json.get(raw, "accounts")
+    if nested.starts_with("[") { return zoaholic.json.items(nested) }
+    if raw.starts_with("{") { return [raw.clone()] }
+    []
+}
+
+@derive(Copy)
+priv struct AccountStore {
+    body: view str
+    config: view str
+    oauth: view str
+    now: i64
+}
+
+priv fn account_import(request: Request, batch: bool) -> Reply needs { zoaholic.security.Crypto } {
+    import_records(AccountStore { body: request.body, config: request.config, oauth: request.oauth, now: request.now }, batch)
+}
+
+priv fn import_records(request: AccountStore, batch: bool) -> Reply needs { zoaholic.security.Crypto } {
+    let name = zoaholic.json.text(request.body, "provider").trim()
+    let engine = zoaholic.json.text(request.body, "type").trim()
+    if !provider_name_valid(name) { return oauth_error(400, "provider is required") }
+    if !zoaholic.routing.oauth_engine(engine) { return oauth_error(400, "Unsupported OAuth engine") }
+    let provider = provider_for(request.config, name)
+    // The editor may import credentials before the new provider is saved.
+    // When the provider already exists, never bind to a different engine.
+    if !provider.is_empty() && !matching_provider(provider, engine) {
+        return oauth_error(409, "Provider authentication type does not match")
+    }
+    let entries: Vec<str> = if batch { batch_entries(request.body) } else { [request.body.to_owned()] }
+    if entries.is_empty() || entries.len() > 4096 { return oauth_error(400, "Expected 1 to 4096 accounts") }
+    let accounts = records_map(zoaholic.json.get(request.oauth, name))
+    for id in accounts.keys_view() {
+        if zoaholic.json.text(accounts.get(id) ?? "", "type") != engine {
+            return oauth_error(409, "Account authentication type does not match")
+        }
+    }
+    let change = AccountChange { provider: name.clone() }
+    let output = ""
+    let successes: u64 = 0
+    let failed: u64 = 0
+    let skipped: u64 = 0
+    let known = Set.new<str>()
+    let credentials: Vec<str> = []
+    for item in oauth_refs(provider) { let _ = known.insert(ref_name(item)) }
+    let total = entries.len()
+    for i in 0..total {
+        let record = parse_account(entries[i], engine, request.now)
+        let id = zoaholic.json.quote(record.id)
+        let status = "success"
+        let exists = known.contains(record.id)
+        if !record.error.is_empty() {
+            if !batch { return oauth_error(400, record.error) }
+            if record.skipped { skipped += 1; status = "skipped" }
+            else { failed += 1; status = "failed" }
+        } else {
+            for field in ["access_token", "refresh_token", "account_id", "project_id"] {
+                let value = zoaholic.json.get(record.data, field)
+                if present(value) { credentials.push(move value) }
+            }
+            accounts.insert(record.id.clone(), record.data.clone())
+            if known.insert(record.id.clone()) { change.add.push(record.id.clone()) }
+            successes += 1
+        }
+        if batch {
+            output.push("{\"type\":\"progress\",\"index\":$i,\"total\":$total,\"key_id\":$id}\n")
+            output.push("{\"type\":\"item\",\"index\":$i,\"total\":$total,\"key_id\":$id,\"status\":\"$status\",\"already_exists\":$exists,\"error\":${string_or_null(record.error)}}\n")
+        } else {
+            let state = account_status(record.data, request.now)
+            output = "{\"message\":\"Account imported\",\"key_id\":$id,\"already_exists\":$exists,\"status\":\"$state\"}"
+        }
+    }
+    if batch {
+        output.push("{\"type\":\"summary\",\"total\":$total,\"success\":$successes,\"failed\":$failed,\"skipped\":$skipped}\n")
+    }
+    if successes == 0 { return ok(move output) }
+    let probe = zoaholic.json.set("{}", "api", zoaholic.json.array(credentials))
+    if !zoaholic.routing.upstream_allowed(request.config, probe) {
+        return oauth_error(400, "Local gateway credentials cannot be used upstream")
+    }
+    let updated = save_records(request.oauth, name, accounts)
+    if updated.len() > 16_777_216 { return oauth_error(413, "Account storage limit exceeded") }
+    change_refs(request.config, change, Reply { body: output, oauth: updated })
+}
+
+priv fn edit_account(request: Request, old: str, rename: bool) -> Reply {
+    let name = if rename { zoaholic.json.text(request.body, "provider").trim() }
+               else { zoaholic.json.text(request.query, "provider").trim() }
+    if !provider_name_valid(name) || !account_id_valid(old) { return oauth_error(400, "Invalid provider or account") }
+    let accounts = records_map(zoaholic.json.get(request.oauth, name))
+    let .Some(record) = accounts.remove(old) else { return oauth_error(404, "Account not found") }
+    let change = AccountChange { provider: name.clone(), old_id: old.clone() }
+    let output = r#"{"message":"Account removed"}"#
+    if rename {
+        let next = zoaholic.json.text(request.body, "new_key_id").trim()
+        if !account_id_valid(next) || next == zoaholic.json.text(record, "access_token") ||
+           next == zoaholic.json.text(record, "refresh_token") { return oauth_error(400, "Invalid new account identifier") }
+        if accounts.contains(next) { return oauth_error(409, "Account already exists") }
+        change.new_id = next.clone()
+        accounts.insert(next.clone(), move record)
+        output = "{\"message\":\"Account renamed\",\"old_key_id\":${zoaholic.json.quote(old)},\"new_key_id\":${zoaholic.json.quote(next)}}"
+    }
+    let updated = save_records(request.oauth, name, accounts)
+    change_refs(request.config, change, Reply { body: output, oauth: updated })
+}
+
+priv fn copy_accounts(request: Request) -> Reply {
+    let source = zoaholic.json.text(request.body, "source_provider").trim()
+    let target = zoaholic.json.text(request.body, "target_provider").trim()
+    if source == target || !provider_name_valid(source) || !provider_name_valid(target) {
+        return oauth_error(400, "Distinct source and target providers are required")
+    }
+    let old = provider_for(request.config, source)
+    let provider = provider_for(request.config, target)
+    if old.is_empty() || provider.is_empty() { return oauth_error(404, "Provider not found") }
+    let engine = zoaholic.json.text(provider, "engine")
+    if !zoaholic.routing.oauth_engine(engine) || zoaholic.json.text(old, "engine") != engine ||
+       zoaholic.json.text(provider, "auth_mode") == "api_key" {
+        return oauth_error(409, "Cannot copy credentials across authentication types")
+    }
+    let records = zoaholic.json.fields(zoaholic.json.get(request.oauth, source))
+    if records.is_empty() { return oauth_error(404, "Source provider has no accounts") }
+    let accounts = records_map(zoaholic.json.get(request.oauth, target))
+    let change = AccountChange { provider: target.clone() }
+    for item in records {
+        if accounts.contains(item.key) { continue }
+        if zoaholic.json.text(item.value, "type") != engine { return oauth_error(409, "Source account type mismatch") }
+        accounts.insert(item.key.clone(), item.value.clone())
+        change.add.push(item.key.clone())
+    }
+    let output = "{\"message\":\"OAuth state copied\",\"source_provider\":${zoaholic.json.quote(source)},\"target_provider\":${zoaholic.json.quote(target)},\"copied\":${change.add.len()}}"
+    if change.add.is_empty() { return ok(move output) }
+    let updated = save_records(request.oauth, target, accounts)
+    if updated.len() > 16_777_216 { return oauth_error(413, "Account storage limit exceeded") }
+    change_refs(request.config, change, Reply { body: output, oauth: updated })
+}
+
+/// A successful provider rename moves the private account scope rather than
+/// leaving a credential map that a new provider with the old name could use.
+priv fn reconcile_accounts(request: Request, move result: Reply) -> Reply {
+    if result.config.is_empty() || request.oauth.is_empty() || request.oauth == "{}" { return result }
+    let previous = zoaholic.json.get(request.config, "providers")
+    if previous == zoaholic.json.get(result.config, "providers") { return result }
+    let oauth = request.oauth.to_owned()
+    let route_id = std.text.strip_prefix(request.path, "/v1/providers/") ?? ""
+    for entry in zoaholic.json.fields(request.oauth) {
+        let original = provider_for(request.config, entry.key)
+        let renamed = !original.is_empty() && request.method == "PUT" && route_id == entry.key
+        let target = if renamed { zoaholic.json.text(request.body, "provider") } else { entry.key.clone() }
+        let row = provider_for(result.config, target)
+        if row.is_empty() {
+            if original.is_empty() { continue }
+            if request.method == "DELETE" && route_id == entry.key {
+                oauth = zoaholic.json.remove(oauth, entry.key)
+                continue
+            }
+            return oauth_error(409, "Use the provider endpoint to remove or rename a provider with OAuth accounts")
+        }
+        let engine = zoaholic.json.text(row, "engine")
+        for account in zoaholic.json.fields(entry.value) {
+            if zoaholic.json.text(account.value, "type") != engine || zoaholic.json.text(row, "auth_mode") == "api_key" {
+                return oauth_error(409, "Remove existing OAuth accounts before changing the authentication type")
+            }
+        }
+        if target != entry.key {
+            if present(zoaholic.json.get(oauth, target)) { return oauth_error(409, "Target already has OAuth accounts") }
+            oauth = zoaholic.json.set(zoaholic.json.remove(oauth, entry.key), target, entry.value)
+        }
+    }
+    if oauth != request.oauth { result.oauth = move oauth }
+    result
+}
+
+priv fn oauth_route(request: Request) -> Reply needs { zoaholic.security.Crypto } {
+    let path = request.path
+    let method = request.method
+    if path == "/v1/oauth/accounts" && method == "GET" { return list_accounts(request) }
+    if path == "/v1/oauth/callback" {
+        return oauth_error(501, "Paste the authorization redirect into the login dialog.")
+    }
+    if path == "/v1/oauth/export" { return oauth_error(403, "Credential export is disabled") }
+    if (method == "PUT" || method == "POST") && !object_valid(request.body) {
+        return oauth_error(400, "Expected a JSON object")
+    }
+    if method == "POST" {
+        if path == "/v1/oauth/import" { return account_import(request, false) }
+        if path == "/v1/oauth/batch_import" { return account_import(request, true) }
+        if path == "/v1/oauth/copy-provider" { return copy_accounts(request) }
+    }
+    let key = std.text.strip_prefix(path, "/v1/oauth/accounts/") ?? return oauth_error(404, "Unknown OAuth endpoint")
+    if method == "DELETE" { return edit_account(request, key, false) }
+    if method == "PUT" && key.ends_with("/rename") {
+        return edit_account(request, std.text.strip_suffix(key, "/rename") ?? "", true)
+    }
+    if method == "GET" && key.ends_with("/quota") { return oauth_error(404, "Quota not available") }
+    oauth_error(405, "Method not allowed")
+}

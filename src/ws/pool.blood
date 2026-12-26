@@ -1,0 +1,148 @@
+namespace zoaholic.ws
+
+priv const MAX_IDLE: u64 = 32
+priv const MAX_IDLE_MS: i64 = 120_000
+priv const MAX_AGE_MS: i64 = 3_300_000
+priv const MAX_CACHE_BYTES: u64 = 524_288
+
+// An idle slot contains protocol state and a non-reversible lookup digest.
+// No plaintext credential, proxy URL or caller token is used as a map key.
+priv struct Link {
+    handle: u64 = 0
+    key: str = ""
+    client: http.WsClient = http.WsClient.closed()
+    created: i64 = 0
+    last_used: i64 = 0
+    epoch: u64 = 0
+}
+
+pub struct Pool {
+    priv idle: Vec<Link> = []
+    priv busy: Set<str> = Set.new()
+}
+
+pub fn pool() -> Pool { Pool {} }
+
+pub struct Settings {
+    pub now: i64
+    pub epoch: u64
+    pub scope: str
+    pub max_response: u64
+    pub header_ms: i64
+    pub allow_loopback: bool = false
+}
+
+pub struct ProviderStream {
+    pub acknowledged: bool = false
+    priv link: Link = Link {}
+    priv payload: str = ""
+    priv upstream: zoaholic.net.Upstream = zoaholic.net.Upstream { url: "" }
+    priv deadline: i64 = 0
+    priv opening_deadline: i64 = 0
+    priv limit: u64 = 0
+    priv received: u64 = 0
+    priv sent: bool = false
+    priv terminal: bool = false
+    priv failed: bool = false
+    priv cacheable: bool = false
+    priv scratch: Vec<u8> = []
+}
+
+pub fn provider() -> ProviderStream { ProviderStream {} }
+
+pub fn ProviderStream.handle(s: ProviderStream) -> u64 { s.link.handle }
+
+priv fn connection_key(req: zoaholic.net.Upstream, settings: Settings) -> str {
+    let identity = std.json.encode<Vec<str>>([settings.scope.clone(), req.url.clone(), req.proxy.clone(), req.headers.clone()])
+    std.enc.hex_32(std.crypto.sha256(identity))
+}
+
+priv fn valid_link(link: Link, now: i64, epoch: u64) -> bool {
+    link.epoch == epoch && now >= link.last_used && now >= link.created &&
+        now - link.last_used < MAX_IDLE_MS && now - link.created < MAX_AGE_MS &&
+        link.client.phase() == .Open && !link.client.has_tx() && !link.client.has_pending_reply()
+}
+
+pub fn Pool.expire(mut p: Pool, now: i64, epoch: u64) needs { zoaholic.net.IO } {
+    let pos: u64 = 0
+    while pos < p.idle.len() {
+        if valid_link(p.idle[pos], now, epoch) { pos += 1; continue }
+        if p.idle.try_remove(pos) is .Some(link) { zoaholic.net.IO.drop(link.handle) }
+    }
+}
+
+pub fn Pool.shutdown(mut p: Pool) needs { zoaholic.net.IO } {
+    for link in p.idle { zoaholic.net.IO.drop(link.handle) }
+    p.idle.clear()
+}
+
+priv fn checkout(mut p: Pool, key: str, settings: Settings) -> Option<Link> needs { zoaholic.net.IO } {
+    p.expire(settings.now, settings.epoch)
+    for i in 0..p.idle.len() {
+        if p.idle[i].key != key { continue }
+        let .Some(link) = p.idle.try_remove(i) else { return .None }
+        // Never forward unsolicited buffered frames from an earlier turn.
+        // A closed or no-longer-idle connection is discarded before sending.
+        let probe: [u8; 1] = [0]
+        if zoaholic.net.IO.tunnel_recv(link.handle, mut probe) == 0 { return .Some(link) }
+        zoaholic.net.IO.drop(link.handle)
+        break
+    }
+    .None
+}
+
+priv fn dial(req: zoaholic.net.Upstream, url: http.Url, key: str, settings: Settings) -> Option<Link>
+    needs { zoaholic.net.IO, zoaholic.security.Crypto } {
+    let .Some(headers) = req.ws_headers() else { return .None }
+    let nonce: [u8; 16] = [0; 16]
+    if zoaholic.security.Crypto.random(mut nonce) != 1 { return .None }
+    let origin = http.origin(url)
+    let parts = origin.split_once("://") ?? return .None
+    let limit = std.num.min(settings.max_response, MAX_PROVIDER_FRAME)
+    let config = http.WsClientConfig { max_frame_bytes: limit, max_message_bytes: limit, max_header_bytes: 65536 }
+    let client = http.WsClient.connect(parts.after, url.target, nonce, headers, .None, config) ?? return .None
+    let handle = req.tunnel()
+    if handle == 0 { return .None }
+    .Some(Link {
+        handle, client, key: key.clone(), epoch: settings.epoch, created: settings.now, last_used: settings.now,
+    })
+}
+
+/// Only called for explicitly enabled streaming Responses routes. A busy
+/// connection, unsupported URL, or disabled local access uses ordinary HTTP.
+pub fn Pool.begin(mut p: Pool, req: zoaholic.net.Upstream, payload: str, settings: Settings) -> Option<ProviderStream>
+    needs { zoaholic.net.IO, zoaholic.security.Crypto } {
+    if req.method != "POST" || req.restricted || !req.aws_region.is_empty() || payload.len() > MAX_PROVIDER_FRAME { return .None }
+    let url = http.parse_url(req.url) ?? return .None
+    if url.scheme != .Https {
+        if !settings.allow_loopback || !req.proxy.is_empty() { return .None }
+        if url.host != "127.0.0.1" && url.host != "[::1]" && url.host != "::1" { return .None }
+    }
+    let key = connection_key(req, settings)
+    if p.busy.contains(key) { return .None }
+    let link = if checkout(mut p, key, settings) is .Some(cached) { cached }
+        else { dial(req, url, key, settings) ?? return .None }
+    let _ = p.busy.insert(key)
+    let timeout = std.num.clamp(req.timeout, 1i64, 86400000i64)
+    let header = if settings.header_ms <= 0 { 30000i64 } else { std.num.min(settings.header_ms, 30000i64) }
+    let cacheable = payload.len() <= MAX_CACHE_BYTES
+    .Some(ProviderStream {
+        link, payload: payload.clone(), upstream: req.clone(), deadline: settings.now + timeout,
+        opening_deadline: settings.now + std.num.min(header, timeout),
+        limit: settings.max_response, cacheable,
+    })
+}
+
+/// A link goes back in the idle pool only after a terminal application event.
+/// Large protocol buffers, failed links and jobs from an old config are dropped.
+pub fn Pool.release(mut p: Pool, mut s: ProviderStream, now: i64, epoch: u64, success: bool) needs { zoaholic.net.IO } {
+    let link = std.mem.replace(mut s.link, Link {})
+    if link.handle == 0 { return }
+    let _ = p.busy.remove(link.key)
+    link.last_used = now
+    if success && s.terminal && !s.failed && s.cacheable && s.received <= MAX_CACHE_BYTES
+        && p.idle.len() < MAX_IDLE && valid_link(link, now, epoch) {
+        p.idle.push(link)
+    } else { zoaholic.net.IO.drop(link.handle) }
+    s = provider()
+}

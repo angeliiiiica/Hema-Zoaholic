@@ -1,0 +1,124 @@
+namespace zoaholic.net
+
+pub const JSON: str = "application/json; charset=utf-8"
+pub const SSE: str = "text/event-stream; charset=utf-8"
+
+/// Only one response can own a client at a time. After committing the
+/// headers, an error must be delivered in the negotiated stream dialect.
+pub struct Output {
+    pub bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub sent: u64 = 0
+    pub status: i32 = 0
+    pub finished: bool = false
+    pub keep: bool = false
+    pub head_only: bool = false
+    pub cors: str = ""
+    pub websocket: bool = false
+}
+
+pub fn Output.pending(o: Output) -> u64 { o.bytes.len() - o.sent }
+
+pub fn Output.write(mut o: Output, fd: i32) -> i64 needs { std.sys.Net } {
+    if o.pending() == 0 { return 0 }
+    let n = flush(fd, o.bytes, o.sent)
+    if n > 0 {
+        o.sent += n.to_u64()
+        if o.sent == o.bytes.len() {
+            o.sent = 0
+            o.bytes.clear()
+        } else if o.sent >= 262144 {
+            o.bytes.consume(o.sent)
+            o.sent = 0
+        }
+    }
+    n
+}
+
+priv fn start(mut o: Output, code: i32, media: str, extra: str) {
+    let line = http.status_line(code.to_u16())
+    if line.is_empty() { o.bytes.push_str("HTTP/1.1 $code Response\r\n") }
+    else { o.bytes.push_str(line) }
+    o.bytes.push_str("X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n")
+    if o.keep { o.bytes.push_str("Connection: keep-alive\r\n") }
+    else { o.bytes.push_str("Connection: close\r\n") }
+    if media == "text/html; charset=utf-8" {
+        o.bytes.push_str("X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'; base-uri 'self'; object-src 'none'\r\n")
+    }
+    if !media.is_empty() && safe_line(media) { o.bytes.push_str("Content-Type: $media\r\n") }
+    if !extra.contains("Cache-Control:") { o.bytes.push_str("Cache-Control: no-store\r\n") }
+    o.bytes.push_str(o.cors)
+    o.bytes.push_str(extra)
+    o.status = code
+}
+
+pub fn Output.reply(mut o: Output, code: i32, media: str, data: [u8], extra: str = "") {
+    if o.status != 0 { return }
+    if o.websocket {
+        o.status = code
+        if code >= 400 { zoaholic.ws.error(mut o.bytes, code, "Request failed", "api_error") }
+        else { http.ws_encode_frame_into(mut o.bytes, true, http.WS_OPCODE_TEXT, data, .None) }
+        o.finished = true
+        return
+    }
+    start(mut o, code, media, extra)
+    if code != 204 && code != 304 { o.bytes.push_str("Content-Length: ${data.len()}\r\n") }
+    o.bytes.push_str("\r\n")
+    if !o.head_only && code != 204 && code != 304 { o.bytes.push_bytes(data) }
+    o.finished = true
+}
+
+pub fn Output.json(mut o: Output, code: i32, data: str, extra: str = "") {
+    o.reply(code, JSON, data, extra)
+}
+
+pub fn Output.problem(mut o: Output, code: i32, message: str, dialect: str = "") {
+    let msg = zoaholic.json.quote(message)
+    let category = match code {
+        401 => "authentication_error", 403 => "permission_error", 404 => "not_found_error",
+        429 => "rate_limit_error", 503 | 529 => "overloaded_error",
+        _ => if code < 500 { "invalid_request_error" } else { "api_error" },
+    }
+    if o.websocket {
+        if o.status != 0 { return }
+        o.status = code
+        zoaholic.ws.error(mut o.bytes, code, message, category)
+        o.finished = true
+        return
+    }
+    if dialect == "claude" {
+        o.json(code, "{\"type\":\"error\",\"error\":{\"type\":\"$category\",\"message\":$msg}}")
+    } else if dialect == "gemini" {
+        let name = match code {
+            401 => "UNAUTHENTICATED", 403 => "PERMISSION_DENIED", 404 => "NOT_FOUND",
+            429 => "RESOURCE_EXHAUSTED", 503 => "UNAVAILABLE", 504 => "DEADLINE_EXCEEDED",
+            _ => if code < 500 { "INVALID_ARGUMENT" } else { "INTERNAL" },
+        }
+        o.json(code, "{\"error\":{\"code\":$code,\"message\":$msg,\"status\":\"$name\"}}")
+    } else {
+        o.json(code, "{\"detail\":$msg,\"error\":{\"type\":\"$category\",\"message\":$msg,\"code\":$code}}")
+    }
+}
+
+pub fn Output.event(mut o: Output, data: str, extra: str = "") {
+    if o.finished || data.is_empty() { return }
+    if o.websocket {
+        let before = o.bytes.len()
+        zoaholic.ws.events(mut o.bytes, data)
+        if o.bytes.len() > before { o.status = 200 }
+        else if data.starts_with(":") {
+            http.ws_encode_frame_into(mut o.bytes, true, http.WS_OPCODE_PING, "", .None)
+        }
+        return
+    }
+    if o.status == 0 {
+        start(mut o, 200, SSE, extra)
+        o.bytes.push_str("X-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n\r\n")
+    }
+    http.encode_chunk(mut o.bytes, data)
+}
+
+pub fn Output.end(mut o: Output) {
+    if o.finished || o.status == 0 { return }
+    if !o.websocket { http.encode_final_chunk(mut o.bytes) }
+    o.finished = true
+}

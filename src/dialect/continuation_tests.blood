@@ -1,0 +1,102 @@
+namespace zoaholic.dialect
+
+test "Responses continuation references require native context for HTTP and streamed calls" {
+    let references: Vec<str> = [
+        r#"{"previous_response_id":"previous","input":[{"type":"function_call_output","call_id":"call_a","output":"answer"}]}"#,
+        r#"{"conversation":"existing","input":"continue"}"#,
+        r#"{"conversation":{"id":"existing"},"input":"continue"}"#,
+    ]
+    for body in references {
+        assert needs_response_context(body)
+        for streaming in [true, false] {
+            for target in ["chat", "claude", "gemini"] {
+                assert request(body, "responses", target, "alias", streaming).is_none()
+            }
+            let native = request(body, "responses", "responses", "alias", streaming) ?? ""
+            assert needs_response_context(native)
+            assert native.contains("previous") || native.contains("existing")
+        }
+    }
+    let standalone = r#"{"previous_response_id":null,"conversation":" ","input":"fresh"}"#
+    assert !needs_response_context(standalone)
+    assert request(standalone, "responses", "chat", "alias", true).is_some()
+}
+
+test "Responses item IDs and signed call IDs survive a second Gemini tool turn" {
+    let reply = r#"{"responseId":"first","candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","args":{"n":1}},"thoughtSignature":"signed"}]},"finishReason":"STOP"}]}"#
+    let complete = response(reply, "gemini", "responses", "alias") ?? ""
+    let wire = stream_json(reply, "gemini", "responses", "alias") ?? ""
+    let streamed = aggregate(wire, "responses", "responses", "alias") ?? ""
+    for body in [complete, streamed] {
+        let parsed = parse_json(body)
+        let item = node(parsed).get("output").at(0)
+        assert item.text("id").starts_with("fc_")
+        assert item.text("call_id").ends_with("__thought__signed")
+        let result = obj([
+            ("type", .Str("function_call_output")), ("call_id", item.get("call_id").json()), ("output", .Str("answer")),
+        ])
+        let user = obj([("role", .Str("user")), ("content", .Str("run"))])
+        let next = obj([("input", list([user, item.json(), result]))])
+        let request = translated(next.encode(), "responses", "gemini")
+        let turns = node(request).get("contents")
+        let call = turns.at(1).get("parts").at(0)
+        assert call.text("thoughtSignature") == "signed"
+        assert call.get("functionCall").text("name") == "lookup"
+        let output = turns.at(2).get("parts").at(0).get("functionResponse")
+        assert output.text("name") == "lookup"
+        assert output.get("response").text("result") == "answer"
+    }
+}
+
+test "split Chat tool names open exactly once with full metadata and live arguments" {
+    let intro = r#"data: {"choices":[{"delta":{"content":"before"}}]}"#
+    let initial = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"get_","arguments":""}}]}}]}"#
+    let started = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"weather","arguments":"{"}}]}}]}"#
+    let final = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"n\":2}"}}]},"finish_reason":"tool_calls"}]}"#
+    for target in ["claude", "responses"] {
+        let s = stream("chat", target, "alias")
+        let wire = s.feed_bytes("$intro\n\n")
+        assert wire.contains("before")
+        assert s.feed_bytes("$initial\n\n").is_empty()
+        wire.push(s.feed_bytes("$started\n\n"))
+        assert wire.contains("get_weather") && wire.contains("call_a") && !s.done
+        assert wire.contains("input_json_delta") || wire.contains("response.function_call_arguments.delta")
+        wire.push(s.feed_bytes("$final\n\ndata: [DONE]\n\n"))
+        assert s.done && !s.failed && s.finish().is_empty()
+        let starts: u64 = 0
+        let args = ""
+        for event in event_values(wire) {
+            let root = node(event)
+            let kind = root.text("type")
+            let item = root.either("content_block", "item")
+            if item.text("type") == "tool_use" || item.text("type") == "function_call" {
+                if kind == "content_block_start" || kind == "response.output_item.added" { starts += 1 }
+                assert item.text("name") == "get_weather"
+            }
+            if kind == "content_block_delta" { args.push(root.get("delta").text("partial_json")) }
+            if kind == "response.function_call_arguments.delta" { args.push(root.text("delta")) }
+        }
+        assert starts == 1 && args == r#"{"n":2}"#
+        let body = parse_json(aggregate(wire, target, "chat", "alias") ?? "")
+        let message = node(body).get("choices").at(0).get("message")
+        assert message.text("content") == "before"
+        let calls = message.get("tool_calls")
+        assert calls.count() == 1 && calls.at(0).text("id") == "call_a"
+        assert calls.at(0).get("function").text("arguments") == args
+    }
+}
+
+test "split zero-argument tools flush before trailing text on completion" {
+    let first = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"no"}}]}}]}"#
+    let second = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"op","arguments":""}}]}}]}"#
+    let tail = r#"data: {"choices":[{"delta":{"content":"after"},"finish_reason":"tool_calls"}]}"#
+    for target in ["claude", "responses"] {
+        let wire = every_byte("$first\n\n$second\n\n$tail\n\ndata: [DONE]\n\n", "chat", target)
+        let final = parse_json(aggregate(wire, target, target, "alias") ?? "")
+        let blocks = node(final).either("content", "output")
+        assert blocks.count() == 2 && blocks.at(0).text("name") == "noop"
+        assert blocks.at(0).either("call_id", "id").value() == "call_0"
+        assert blocks.at(0).either("input", "arguments").as_text() == "{}"
+        assert blocks.at(1).as_text().contains("after")
+    }
+}

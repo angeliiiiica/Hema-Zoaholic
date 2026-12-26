@@ -1,0 +1,218 @@
+namespace zoaholic.routing
+
+/// Each time window is checked independently. Stable status keys are also
+/// the units exposed to the admin reset API.
+priv struct Limit {
+    priv owner: str
+    priv status: str = ""
+    priv metric: str = "request"
+    priv label: str = ""
+    priv amount: f64 = 0.0
+    priv period: i64 = 0
+    priv fixed: bool = false
+    priv per_model: bool = false
+    priv per_ip: bool = false
+    priv model_pattern: str = ""
+    priv ip_pattern: str = ""
+    priv substring: bool = false
+    priv rule: str = ""
+}
+
+priv fn amount_of(value: str) -> Option<f64> {
+    let s = lower(value)
+    if s.is_empty() { return .None }
+    let scale: f64 = match s.byte(s.len() - 1) {
+        'k' => 1.0e3,
+        'm' => 1.0e6,
+        'g' | 'b' => 1.0e9,
+        't' => 1.0e12,
+        _ => 1.0,
+    }
+    let digits = if scale == 1.0 { s.clone() } else { s[0..s.len() - 1].trim() }
+    if digits.is_empty() || digits.starts_with(".") || digits.ends_with(".") { return .None }
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) && digits.byte(i) != '.' { return .None }
+    }
+    let n = std.num.parse_f64(digits) ?? return .None
+    if !n.is_finite() || n < 0.0 || n > 1.0e100 { return .None }
+    .Some(n * scale)
+}
+
+priv fn period_of(unit: str) -> Option<i64> {
+    if unit == "inf" || unit == "infinite" || unit == "forever" || unit == "permanent" || unit == "∞" {
+        return .Some(0)
+    }
+    let at: u64 = 0
+    while at < unit.len() && std.text.is_ascii_digit(unit.byte(at)) { at += 1 }
+    let n: i64 = if at == 0 { 1 } else { std.num.parse_i64(unit[0..at]) ?? return .None }
+    let suffix = unit[at..unit.len()].clone()
+    let seconds: i64 = match suffix {
+        "s" | "sec" | "second" | "seconds" => 1,
+        "m" | "min" | "minute" | "minutes" | "rpm" | "tpm" | "otpm" => 60,
+        "h" | "hr" | "hour" | "hours" | "rph" | "tph" | "otph" => 3600,
+        "d" | "day" | "days" | "rpd" | "tpd" | "otpd" => 86400,
+        "w" | "week" | "weeks" => 604800,
+        "mo" | "month" | "months" => 2592000,
+        "y" | "year" | "years" => 31536000,
+        _ => return .None,
+    }
+    // Keep window arithmetic well within the signed millisecond range.
+    if n <= 0 || n > 3_153_600_000 / seconds { return .None }
+    .Some(n * seconds * 1000)
+}
+
+priv fn add_windows(mut limits: Vec<Limit>, base: Limit, spec: str, legacy: bool) -> bool {
+    if spec.is_empty() { return false }
+    for chunk in spec.split(",") {
+        let text = chunk.trim()
+        let fixed = text.ends_with(":fixed")
+        let label = if fixed { text.strip_suffix(":fixed") ?? return false }
+                    else { text.strip_suffix(":sliding") ?? text.clone() }
+        let parts = label.split_once("/") ?? return false
+        let .Some(amount) = amount_of(parts.before) else { return false }
+        let unit = lower(parts.after)
+        let item = base.clone()
+        item.amount = amount
+        item.fixed = fixed
+        item.label = label
+        if legacy && unit == "tpr" {
+            item.metric = "tpr"
+        } else {
+            let .Some(ms) = period_of(unit) else { return false }
+            item.period = ms
+            if legacy {
+                if unit == "tpm" || unit == "tph" || unit == "tpd" { item.metric = "token" }
+                if unit == "otpm" || unit == "otph" || unit == "otpd" { item.metric = "token_out" }
+            }
+        }
+        if item.status.is_empty() { item.status = "key:${item.metric}:default" }
+        limits.push(item)
+    }
+    true
+}
+
+priv fn recognized_metric(value: str) -> bool {
+    value == "request" || value == "cost" || value == "token" || value == "token_in" || value == "token_out"
+}
+
+priv fn quota_field(owner: str, key: str) -> Limit {
+    let name = key.trim()
+    let first = lower(name)
+    let qualifier = "default"
+    if (try name.split_once(":")).ok() is .Some(parts) {
+        first = lower(parts.before)
+        if !parts.after.is_empty() { qualifier = parts.after.clone() }
+        if first == "ip" {
+            let metric = lower(qualifier)
+            if metric == "max" {
+                return Limit { owner: owner.clone(), metric: "ip", status: "key:unique_ip:default" }
+            }
+            if metric == "rate" { metric = "request" }
+            if recognized_metric(metric) {
+                return Limit { owner: owner.clone(), status: "ip:$metric:default", metric, per_ip: true }
+            }
+        }
+    }
+    if first.is_empty() || first == "default" { first = "request" }
+    if recognized_metric(first) {
+        let time_labels: Vec<str> = ["default", "daily", "day", "hourly", "hour", "weekly", "week", "monthly", "month", "yearly", "year"]
+        let model = if first.starts_with("token") && !time_labels.contains(qualifier) { qualifier.clone() } else { "" }
+        return Limit {
+            owner: owner.clone(), status: "key:$first:$qualifier", metric: first,
+            model_pattern: model, substring: true,
+        }
+    }
+    Limit { owner: owner.clone(), status: "model:request:$name", per_model: true, model_pattern: name, substring: true }
+}
+
+priv fn dimensional(mut limits: Vec<Limit>, owner: str, raw: str) -> bool {
+    if absent(raw) { return true }
+    if !is_array(raw) { return false }
+    let rows = zoaholic.json.items(raw)
+    if rows.len() > 200 { return false }
+    let ids: Set<str> = Set.new()
+    for i in 0..rows.len() {
+        let rule = rows[i]
+        if !is_object(rule) { return false }
+        let id = zoaholic.json.text(rule, "id").trim()
+        if id.is_empty() { id = "qr_$i" }
+        if id.len() > 256 || !safe_text(id) || !ids.insert(id.clone()) { return false }
+        let metric = lower(zoaholic.json.text(rule, "measure"))
+        if metric.is_empty() { metric = "request" }
+        if !recognized_metric(metric) && metric != "ip" { return false }
+        let expected = if metric == "ip" { "count_distinct" } else if metric == "request" { "count" } else { "sum" }
+        let agg = lower(zoaholic.json.text(rule, "aggregate"))
+        if !agg.is_empty() && agg != expected { return false }
+        let groups = zoaholic.json.get(rule, "group_by")
+        if !absent(groups) && !is_array(groups) { return false }
+        let by_ip = false
+        let by_model = false
+        for dim in zoaholic.json.items(groups) {
+            let label = lower(zoaholic.json.unquote(dim))
+            if label == "ip" { by_ip = true }
+            else if label == "model" { by_model = true }
+            else { return false }
+        }
+        if metric == "ip" && by_ip { return false }
+        let filters = zoaholic.json.get(rule, "where")
+        if !absent(filters) && !is_object(filters) { return false }
+        for f in zoaholic.json.fields(filters) {
+            if f.key != "ip" && f.key != "model" { return false }
+            if !absent(f.value) && !f.value.starts_with("\"") { return false }
+        }
+        let ip_pattern = zoaholic.json.text(filters, "ip").trim()
+        if ip_pattern.contains("/") && !zoaholic.security.valid_network(ip_pattern) { return false }
+        let item = Limit {
+            owner: owner.clone(), status: "rule:$id", metric, per_ip: by_ip, per_model: by_model,
+            ip_pattern, model_pattern: zoaholic.json.text(filters, "model").trim(), rule: rule.clone(),
+        }
+        if !add_windows(mut limits, item, zoaholic.json.text(rule, "limit"), false) { return false }
+    }
+    true
+}
+
+priv fn add_rate_limits(mut limits: Vec<Limit>, owner: str, raw: str) -> bool {
+    if absent(raw) { return true }
+    if !is_object(raw) {
+        let spec = zoaholic.json.unquote(raw).trim()
+        if raw.starts_with("\"") && spec.is_empty() { return true }
+        return add_windows(mut limits, Limit { owner: owner.clone() }, spec, true)
+    }
+    for field in zoaholic.json.fields(raw) {
+        let item = quota_field(owner, field.key)
+        if !add_windows(mut limits, item, zoaholic.json.unquote(field.value), true) { return false }
+    }
+    true
+}
+
+priv fn add_policy(mut limits: Vec<Limit>, owner: str, prefs: str) -> bool {
+    if absent(prefs) { return true }
+    if !is_object(prefs) { return false }
+    let quota = zoaholic.json.get(prefs, "quota")
+    if !absent(quota) && !is_object(quota) { return false }
+    let fields = zoaholic.json.fields(quota)
+    for field in fields {
+        if !add_windows(mut limits, quota_field(owner, field.key), zoaholic.json.unquote(field.value), false) {
+            return false
+        }
+    }
+    let credits = zoaholic.json.number(prefs, "credits", -1.0)
+    if fields.is_empty() && credits >= 0.0 && credits.is_finite() {
+        limits.push(Limit {
+            owner: owner.clone(), status: "key:cost:default", metric: "cost", amount: credits,
+            period: 0, label: "${std.json.encode(credits)}/inf",
+        })
+    }
+    if !add_rate_limits(mut limits, owner, zoaholic.json.get(prefs, "rate_limit")) { return false }
+    dimensional(mut limits, owner, zoaholic.json.get(prefs, "quota_rules"))
+}
+
+priv fn policy_limits(access: Access) -> Option<Vec<Limit>> {
+    let limits: Vec<Limit> = []
+    if !add_policy(mut limits, "@global", access.global_prefs) { return .None }
+    for key in access.chain {
+        if !add_policy(mut limits, key.id, key.prefs) { return .None }
+    }
+    for limit in access.delegated_limits { limits.push(limit.clone()) }
+    .Some(limits)
+}

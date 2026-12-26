@@ -4,10 +4,11 @@ import { PlaneSelect } from '../components/PlaneSelect';
 import { TimeoutSettings } from '../components/TimeoutSettings';
 import { toastSuccess, toastError, toastWarning } from '../components/Toast';
 import { apiFetch } from '../lib/api';
+import { useServerCapabilities } from '../lib/serverCapabilities';
 import { TIMEOUT_KEYS, type TimeoutDefaults } from '../lib/timeoutSettings';
 import { useAuthStore } from '../store/authStore';
 import { ScrollPages } from './channels/components/ChannelPages';
-import { readPrices, serializePrices, type PriceRow } from './settings/fields';
+import { readPrices, retentionNotice, serializePrices, validRetentionClock, validRetentionZone, type PriceRow } from './settings/fields';
 import { LogCleanup } from './settings/LogCleanup';
 import './settings/Settings.css';
 
@@ -20,6 +21,7 @@ interface Preferences extends Record<string, unknown> {
   log_retention_mode?: string;
   log_retention_days?: number;
   log_retention_run_at?: string;
+  log_retention_timezone?: string;
   external_clients?: ExternalClient[];
   model_price?: Record<string, string> | null;
 }
@@ -84,7 +86,12 @@ function SettingsLoader({ retry }: { retry: () => void }) {
 }
 
 function SettingsEditor({ data }: { data: SettingsData }) {
+  const { log_retention_rows: rowLimit, log_raw_payloads: rawPayloads } = useServerCapabilities();
+  const fixedZone = typeof rowLimit === 'number';
   const [preferences, setPreferences] = useState(data.preferences);
+  const automatic = preferences.log_retention_mode === 'auto_delete';
+  const zoneInvalid = fixedZone && !validRetentionZone(preferences.log_retention_timezone);
+  const clockInvalid = fixedZone ? !validRetentionClock(preferences.log_retention_run_at) : preferences.log_retention_run_at === '';
   const [blacklist, setBlacklist] = useState(data.blacklist);
   const [prices, setPrices] = useState(() => readPrices(data.preferences.model_price));
   const [priceError, setPriceError] = useState('');
@@ -128,8 +135,12 @@ function SettingsEditor({ data }: { data: SettingsData }) {
       controls.current?.go('调度与访问');
       return toastWarning('渠道冷却时间必须为非负整数');
     }
-    if (!Number.isInteger(retention) || retention < 0 || (preferences.log_retention_mode === 'auto_delete' &&
-      (!Number.isInteger(days) || days < 1 || days > 3650 || preferences.log_retention_run_at === ''))) {
+    if (zoneInvalid && (automatic || 'log_retention_timezone' in changes)) {
+      controls.current?.go('日志保留');
+      return toastWarning('请将清理时区改为 UTC 或固定偏移量，例如 +08:00。');
+    }
+    if ((rawPayloads !== false && (!Number.isInteger(retention) || retention < 0)) || (automatic &&
+      (!Number.isInteger(days) || days < 1 || days > 3650 || clockInvalid))) {
       controls.current?.go('日志保留');
       return toastWarning('请检查日志保留时间、天数和执行时间');
     }
@@ -227,22 +238,36 @@ function SettingsEditor({ data }: { data: SettingsData }) {
         </div>)}
       </>,
       日志保留: <>
-        <div className="sy-heading"><h2>日志保留策略</h2></div>
+        <div className="sy-heading"><div>
+          <h2>日志保留策略</h2>
+          {fixedZone && <p>{retentionNotice(rowLimit)}</p>}
+          {rawPayloads === false && <p>日志仅包含统计信息和重试记录，不保存请求头、请求体或响应内容。</p>}
+        </div></div>
         <div className="sy-grid sy-retention">
-          <label>请求体和响应体保留时间（小时）<input type="number" min={0} value={Number.isNaN(preferences.log_raw_data_retention_hours) ? '' : preferences.log_raw_data_retention_hours ?? 24}
-            onChange={e => update({ log_raw_data_retention_hours: e.target.valueAsNumber })} /><small>设为 0 时只保留基础日志。</small></label>
+          {rawPayloads !== false && <label>请求体和响应体保留时间（小时）<input type="number" min={0} value={Number.isNaN(preferences.log_raw_data_retention_hours) ? '' : preferences.log_raw_data_retention_hours ?? 24}
+            onChange={e => update({ log_raw_data_retention_hours: e.target.valueAsNumber })} /><small>设为 0 时只保留基础日志。</small></label>}
           <label>日志记录保留方式<PlaneSelect label="日志记录保留方式" value={preferences.log_retention_mode ?? 'keep'}
-            options={[{ value: 'keep', label: '永久保留' }, { value: 'manual', label: '仅手动清理' }, { value: 'auto_delete', label: '自动删除过期日志' }]}
-            onChange={value => update({ log_retention_mode: value })} /><small>整条日志和包体分别设置保留时间。</small></label>
-          {preferences.log_retention_mode === 'auto_delete' && <>
+            options={[{ value: 'keep', label: fixedZone ? '不按天数删除' : '永久保留' }, { value: 'manual', label: fixedZone ? '手动清理' : '仅手动清理' }, { value: 'auto_delete', label: '自动删除过期日志' }]}
+            onChange={value => update({ log_retention_mode: value })} />
+            <small>{fixedZone ? '记录条数上限适用于所有保留方式。' : '整条日志和包体分别设置保留时间。'}</small></label>
+          {automatic && <>
             <div><label>保留天数<input type="number" min={1} max={3650} value={Number.isNaN(preferences.log_retention_days) ? '' : preferences.log_retention_days ?? 30}
               onChange={e => update({ log_retention_days: e.target.valueAsNumber })} /></label>
               <div className="sy-presets">{[7, 30, 90].map(days => <button key={days} aria-pressed={(preferences.log_retention_days ?? 30) === days}
                 onClick={() => update({ log_retention_days: days })}>{days} 天</button>)}</div>
             </div>
-            <label>每日执行时间<input type="time" value={preferences.log_retention_run_at ?? '03:00'} onChange={e => update({ log_retention_run_at: e.target.value })} />
-              <small>按服务器时区执行，可通过 log_retention_timezone 指定时区。</small></label>
+            <label>每日执行时间<input type="time" aria-invalid={clockInvalid} value={preferences.log_retention_run_at ?? '03:00'} onChange={e => update({ log_retention_run_at: e.target.value })} />
+              {clockInvalid ? <small role="alert">请填写有效时间，例如 03:00。</small>
+                : <small>{fixedZone ? '按下方指定的时区执行。' : '按服务器时区执行，可通过 log_retention_timezone 指定时区。'}</small>}</label>
           </>}
+          {fixedZone && (automatic || zoneInvalid || 'log_retention_timezone' in changes) && <label>清理时区
+            <input className="sy-mono" value={preferences.log_retention_timezone ?? ''} placeholder="UTC"
+              aria-invalid={zoneInvalid} aria-describedby="retention-zone-help" autoComplete="off" spellCheck={false}
+              onChange={e => update({ log_retention_timezone: e.target.value.trim() })} />
+            {zoneInvalid
+              ? <small id="retention-zone-help" className="sy-danger" role="alert">不支持 IANA 时区名称或此偏移量。请明确填写 UTC 或固定偏移量，例如 +08:00。</small>
+              : <small id="retention-zone-help">留空使用 UTC。可填写 -14:00 至 +14:00 的固定偏移量，不随夏令时变化。</small>}
+          </label>}
         </div>
       </>,
       日志清理: <LogCleanup />,

@@ -1,8 +1,7 @@
 services:
   zoaholic:
-    container_name: zoaholic
     build: .
-    restart: always
+    restart: unless-stopped
     user: "10001:10001"
     read_only: true
     tmpfs:
@@ -12,19 +11,13 @@ services:
     security_opt:
       - no-new-privileges:true
     ports:
-      - 8001:8000
-    # 宿主机挂载目录需确保 uid/gid 10001 可写：mkdir -p data plugins && chown -R 10001:10001 data plugins
-    # 配置文件默认存放在 ./data/api.yaml（容器内 /home/data/api.yaml），无需提前创建空文件，初始化向导会自动生成。
+      - "127.0.0.1:8001:8000"
     volumes:
-      - ./data:/home/data
-      - ./plugins:/home/plugins
+      - zoaholic-data:/app/data
     environment:
-      - TZ=Asia/Shanghai
-      - DB_TYPE=sqlite
-      - DB_PATH=/home/data/stats.db
-      - DATA_DIR=/home/data
-      - API_YAML_PATH=/home/data/api.yaml
-      - CONFIG_STORAGE=file
-      # - CONFIG_STORAGE=db  # 可选：改由数据库保存配置
-      # - DATABASE_URL=postgresql://user:pass@host:5432/dbname
-      # - CONFIG_URL=http://file_url/api.yaml  # 可选：远程配置
+      PORT: "8000"
+      DATA_DIR: /app/data
+      STATIC_DIR: /app/static
+
+volumes:
+  zoaholic-data:

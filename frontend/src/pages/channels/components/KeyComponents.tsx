@@ -3,6 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import './KeyComponents.css';
 
 import type { EnabledPluginValue } from '../../../lib/pluginEntries';
+import { accountStatus, canAuthorize, useServerCapabilities } from '../../../lib/serverCapabilities';
 import type { ApiKeyObj, BalanceResult } from '../types';
 import {
   getQuotaRingText,
@@ -247,6 +248,7 @@ interface RackCardProps {
 }
 
 export function RackCard({ idx, keyObj, providerName, engine, enabledPlugins, runtimeKeyStatus, localCountdowns, balanceResults, oauthAccounts, isOAuthEngine, onFocus, onImport, onLogin, expanded = false }: RackCardProps) {
+  const features = useServerCapabilities();
   const runtime = runtimeKeyStatus[providerName];
   const entry = keyObj.disabled ? undefined : runtime?.auto_disabled?.find(item => item.key === keyObj.key)
     ?? runtime?.cooling?.find(item => item.key === keyObj.key);
@@ -268,7 +270,7 @@ export function RackCard({ idx, keyObj, providerName, engine, enabledPlugins, ru
   // 窄卡片只截短密钥前缀，保留末四位用于区分同一渠道的密钥。备注仍按整行截断。
   const keepSuffix = !keyObj.label?.trim() && labelText.length > 8;
   const quota = rackGauges.map(g => `${g.label} ${getQuotaRingText(g, g.percent ?? null)}`).join(' · ');
-  const title = [`${idx + 1}. ${labelText}`, status, bal?.level, quota].filter(Boolean).join(' · ');
+  const title = [`${idx + 1}. ${labelText}`, status, oauthAccount && accountStatus(oauthAccount), bal?.level, quota].filter(Boolean).join(' · ');
 
   return (
     <div className="key-card" data-key-card={idx} data-expanded={expanded}
@@ -300,8 +302,8 @@ export function RackCard({ idx, keyObj, providerName, engine, enabledPlugins, ru
       </button>
       {isOAuthEmpty && (
         <div className="key-oauth-actions">
-          <button type="button" onClick={onImport} title="粘贴 Refresh Token"><ClipboardPaste />导入</button>
-          <button type="button" onClick={onLogin} title="浏览器登录"><LogIn />登录</button>
+          <button type="button" onClick={onImport} title="导入 OAuth 账号"><ClipboardPaste />导入</button>
+          {canAuthorize(features, engine) && <button type="button" onClick={onLogin} title="浏览器登录"><LogIn />登录</button>}
         </div>
       )}
     </div>

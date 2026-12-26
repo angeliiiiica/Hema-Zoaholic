@@ -1,0 +1,236 @@
+namespace zoaholic
+
+priv const VERSION: str = "1.8.0-blood"
+priv const EMPTY_CONFIG: str = r#"{"providers":[],"api_keys":[],"preferences":{}}"#
+
+priv struct Options {
+    addr: std.sys.SocketAddr
+    data: str
+    database: str
+    database_url: str
+    d1: bool
+    assets: str
+    origins: Vec<str>
+    trusted: Vec<str>
+    session_key: str
+    refresh_engines: str
+    clients: Vec<zoaholic.oauth.Client>
+    timeouts: zoaholic.routing.Timeouts
+    max_request: u64
+    max_response: u64
+    max_ws: u64
+    capacity: u64
+    retain: u64
+    allow_private: bool
+    sync_path: str
+}
+
+priv struct App {
+    options: Options
+    config: str
+    identity: str
+    oauth: str = "{}"
+    state: zoaholic.routing.State
+    started: i64
+    next_id: i64
+    cleanup: Cleanup = Cleanup {}
+    healthy: bool = true
+    refresh: zoaholic.oauth.Scheduler = zoaholic.oauth.scheduler()
+    ws_pool: zoaholic.ws.Pool = zoaholic.ws.pool()
+    flows: zoaholic.admin.Flows = zoaholic.admin.new_flows()
+    tiers: Map<str, Observation> = Map.new()
+    failures: Map<str, Vec<i64>> = Map.new()
+    epoch: u64 = 0
+}
+
+priv fn report(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Zoaholic: $msg")
+    1
+}
+
+priv fn env(name: str, fallback: str = "") -> str needs { std.sys.Env } {
+    let text = (std.sys.Env.var(name) ?? "").trim()
+    if text.is_empty() { fallback.clone() } else { text }
+}
+
+priv fn flag(name: str) -> bool needs { std.sys.Env } {
+    let value = std.text.ascii_lower_str(env(name))
+    value == "true" || value == "1" || value == "yes"
+}
+
+priv fn use_config_path(data: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = env("API_YAML_PATH")
+    if !path.is_empty() { return path }
+    if std.sys.Fs.exists("api.yaml") ?? false { "api.yaml" } else { std.path.join(data, "api.yaml") }
+}
+
+priv fn options() -> Option<Options> needs { std.sys.Env, std.sys.Fs } {
+    let port = std.num.parse_u64(env("PORT", "8000")) ?? return .None
+    if port > 65535 { return .None }
+    let host = env("HOST", "127.0.0.1")
+    let addr = std.sys.SocketAddr.parse_ip(host, port.to_u16()) ?? return .None
+    let data = env("DATA_DIR", "data")
+    let backend = std.text.ascii_lower_str(env("DB_TYPE"))
+    let database_url = env("DATABASE_URL", env("SQLALCHEMY_DATABASE_URL"))
+    let database = env("DB_PATH", std.path.join(data, "zoaholic.db"))
+    if !backend.is_empty() && backend != "sqlite" && backend != "postgres" &&
+       backend != "postgresql" && backend != "d1" && backend != "mysql" && backend != "mariadb" { return .None }
+    if database_url.starts_with("sqlite:///") {
+        database = database_url.strip_prefix("sqlite:///") ?? return .None
+        database_url = ""
+    }
+    if (backend == "d1" || backend == "sqlite") && !database_url.is_empty() { return .None }
+    if !backend.is_empty() && backend != "sqlite" && backend != "d1" && database_url.is_empty() { return .None }
+    if database.is_empty() { return .None }
+    let private = flag("ALLOW_PRIVATE_UPSTREAMS")
+    let secret = env("JWT_SECRET")
+    if secret == "dev-insecure-jwt-secret" { return .None }
+    let trusted: Vec<str> = []
+    for rule in env("TRUSTED_PROXY_CIDRS").split(",") {
+        if rule.trim().is_empty() { continue }
+        if !zoaholic.security.valid_network(rule.trim()) { return .None }
+        trusted.push(rule.trim())
+    }
+    let origins: Vec<str> = []
+    for origin in env("CORS_ORIGINS").split(",") {
+        if origin.trim().is_empty() { continue }
+        if !zoaholic.net.safe_line(origin) { return .None }
+        origins.push(origin.trim())
+    }
+    let max_in = std.num.parse_u64(env("MAX_REQUEST_BYTES", "33554432")) ?? return .None
+    let max_ws = std.num.parse_u64(env("WS_MAX_FRAME_BYTES", "10485760")) ?? return .None
+    let max_out = std.num.parse_u64(env("MAX_RESPONSE_BYTES", "67108864")) ?? return .None
+    let limit = std.num.parse_u64(env("MAX_CONNECTIONS", "256")) ?? return .None
+    let keep = std.num.parse_u64(env("LOG_RETENTION_ROWS", "10000")) ?? return .None
+    if max_in == 0 || max_in > 134217728 || max_out == 0 || max_out > 268435456 ||
+       max_ws < 1 || max_ws > 134217728 || limit < 1 || limit > 1024 || keep > 100000 { return .None }
+    let clients = zoaholic.oauth.clients()
+    let refresh_engines = zoaholic.oauth.enabled(clients)
+    let sync = if flag("SYNC_CONFIG_TO_FILE") { use_config_path(data) } else { "" }
+    .Some(Options {
+        addr: addr, data: data.clone(), database, database_url, d1: backend == "d1",
+        assets: env("STATIC_DIR", "static"), origins: origins, trusted: trusted,
+        timeouts: zoaholic.routing.env_timeouts(),
+        session_key: secret, refresh_engines, clients, max_request: max_in, max_response: max_out, max_ws, capacity: limit,
+        retain: keep, allow_private: private, sync_path: sync
+    })
+}
+
+priv fn config_file(path: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, zoaholic.store.CONFIG_LIMIT) ?? return ""
+    zoaholic.store.parse_config(bytes.to_str() ?? "")
+}
+
+priv fn seed_config(data: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let plain = env("CONFIG_YAML")
+    let encoded = env("CONFIG_YAML_BASE64")
+    if !plain.is_empty() { return zoaholic.store.parse_config(plain) }
+    if !encoded.is_empty() {
+        let bytes = std.enc.base64_decode_vec(encoded, .Standard) ?? return ""
+        return zoaholic.store.parse_config(std.text.from_utf8(bytes) ?? "")
+    }
+    let path = use_config_path(data)
+    if !env("API_YAML_PATH").is_empty() || (std.sys.Fs.exists(path) ?? true) { return config_file(path) }
+    EMPTY_CONFIG
+}
+
+priv fn normalize(raw: str) -> str {
+    if raw.is_empty() || raw.len() > zoaholic.store.CONFIG_LIMIT || !zoaholic.json.valid(raw) { return "" }
+    let config = zoaholic.routing.normalize(raw)
+    if !zoaholic.routing.validate(config).is_empty() { return "" }
+    config
+}
+
+priv fn session_identity(identity: str, secret: str) -> str {
+    if identity.is_empty() || secret.is_empty() { return identity.clone() }
+    zoaholic.json.set(identity, "jwt_secret", zoaholic.json.quote(secret))
+}
+
+priv fn write_snapshot(path: str, config: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return true }
+    let value = std.json.format_pretty(config) ?? return false
+    std.sys.Fs.write_durable(path, value, .Stable) ?? return false
+    true
+}
+
+priv fn run(move opts: Options, args: Vec<str>) -> u8
+    needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio,
+            zoaholic.net.IO, zoaholic.security.Crypto, zoaholic.store.SQLite } {
+    if zoaholic.net.IO.open() == 0 { return report("Unable to initialize HTTP transport") }
+    defer zoaholic.net.IO.close()
+    let db = if opts.d1 {
+        zoaholic.store.open_d1() ?? return report("D1 database unavailable. Check settings and access.")
+    } else if opts.database_url.is_empty() {
+        std.sys.Fs.make_dir_all(opts.data) ?? return report("Cannot create DATA_DIR")
+        zoaholic.store.open(opts.database) ?? return report("Database unavailable or already in use")
+    } else {
+        zoaholic.store.connect(opts.database_url) ?? return report("Remote database, driver or writer lock unavailable")
+    }
+    defer db.close()
+    let snapshot = db.load() ?? return report("Unable to read database")
+    let fresh = snapshot.config.is_empty() && snapshot.identity.is_empty()
+    if args.len() == 2 && args[0] == "--import-legacy" {
+        if !fresh { return report("Legacy import requires an empty destination") }
+        snapshot = zoaholic.store.import_legacy(args[1]) ?? return report("No usable legacy configuration or administrator")
+    }
+    if args.len() == 2 && args[0] == "--import-config" {
+        snapshot.config = config_file(args[1])
+    } else if fresh && snapshot.config.is_empty() {
+        // Prefer the operator's explicit legacy DB snapshot over any
+        // ambient bootstrap configuration in the current working directory.
+        snapshot.config = seed_config(opts.data)
+    }
+    let config = normalize(snapshot.config)
+    if config.is_empty() { return report("Invalid or unreadable configuration. Existing state was not replaced.") }
+    if !snapshot.identity.is_empty() {
+        if !zoaholic.json.valid(snapshot.identity) || zoaholic.json.text(snapshot.identity, "username").is_empty() ||
+           zoaholic.json.text(snapshot.identity, "password_hash").is_empty() { return report("Invalid stored administrator") }
+        let old = zoaholic.json.text(snapshot.identity, "jwt_secret")
+        if old.is_empty() || old == "dev-insecure-jwt-secret" {
+            let key = zoaholic.security.random_token()
+            if key.is_empty() { return report("Unable to initialize session signing") }
+            snapshot.identity = zoaholic.json.set(snapshot.identity, "jwt_secret", zoaholic.json.quote(key))
+        }
+    }
+    if args.len() == 2 && (args[0] == "--export-config" || args[0] == "--export-previous") {
+        let value = if args[0] == "--export-previous" { db.previous() ?? "" } else { config.clone() }
+        if value.is_empty() || fresh || (std.sys.Fs.exists(args[1]) ?? true) { return report("Export needs a stored configuration and a new file") }
+        if !write_snapshot(args[1], value) { return report("Unable to export configuration") }
+        return 0
+    }
+    db.save(zoaholic.store.Changes { config: config.clone(), identity: snapshot.identity.clone() }) ?? return report("Unable to save configuration")
+    if !args.is_empty() {
+        std.sys.Stdio.eprintln("Configuration imported into the database")
+        return 0
+    }
+    let now = wall()
+    let state = zoaholic.routing.load_state(config, snapshot.routing, now)
+    let id = db.next_id() ?? return report("Unable to read request history")
+    let identity = session_identity(snapshot.identity, opts.session_key)
+    let oauth = if snapshot.oauth.is_empty() { "{}" } else { snapshot.oauth.clone() }
+    if !zoaholic.json.valid(oauth) || !oauth.starts_with("{") { return report("Invalid stored account records") }
+    let app = App { options: opts, oauth, config: config, identity: identity, state: state, started: now, next_id: id }
+    serve(mut app, db)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, zoaholic.net.IO, zoaholic.security.Crypto, zoaholic.store.SQLite } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--version" {
+            std.sys.Stdio.eprintln("Zoaholic $VERSION")
+            return 0
+        }
+        if args.len() == 2 && args[0] == "--check-config" {
+            if normalize(config_file(args[1])).is_empty() { return report("Configuration is invalid or unreadable") }
+            std.sys.Stdio.eprintln("Configuration OK")
+            return 0
+        }
+        if !args.is_empty() && !(args.len() == 2 && !args[1].is_empty() &&
+            (args[0] == "--import-legacy" || args[0] == "--import-config" || args[0] == "--export-config" || args[0] == "--export-previous")) {
+            std.sys.Stdio.eprintln("Usage: zoaholic [--version | --check-config FILE | --import-config FILE | --import-legacy DB | --export-config NEW_FILE | --export-previous NEW_FILE]")
+            return if args.len() == 1 && args[0] == "--help" { 0 } else { 2 }
+        }
+        let .Some(opts) = options() else { return report("Invalid database, listen, limit, proxy or session settings") }
+        run(move opts, args)
+    }
+}

@@ -1,0 +1,179 @@
+namespace zoaholic.admin
+
+test "channel tests use a fresh provider and one selected credential" {
+    let body = r#"{"provider_snapshot":{"provider":"sample","api":["!unused",{"active":"label"}],"api_keys":[{"key":"other"}],"sub_channels":[{}],"model_prefix":"p/","model":[{"upstream":"alias"}],"_transient":true},"model":"alias","upstream_model":"upstream","timeout":5,"prompt":"测试"}"#
+    let request = channel_request("/v1/channels/test", body, "{}")
+    assert request.error.is_empty()
+    assert request.timeout == 5
+    assert request.model == "p/alias"
+    assert zoaholic.json.text(request.provider, "api") == "active"
+    assert !request.provider.contains("unused")
+    assert !request.provider.contains("other")
+    assert !request.provider.contains("_transient")
+    assert !request.provider.contains("sub_channels")
+    assert zoaholic.json.text(request.payload, "model") == "p/alias"
+    assert zoaholic.json.get(request.provider, "model") == r#"[{"upstream":"alias"}]"#
+    assert !request.payload.contains("active")
+    let failed = channel_result("/v1/channels/test", request, 401, "private upstream detail", 4)
+    assert failed.status == 200
+    assert zoaholic.json.flag(failed.body, "auth_failed", false)
+    assert !failed.body.contains("private upstream detail")
+}
+
+test "channel model discovery adapts headers, aliases and upstream data" {
+    let path = "/v1/channels/fetch_models"
+    let req = channel_request(path, r#"{"engine":"gemini","api_key":"fixture","preferences":{"headers":{"Host":"blocked","safe":"allowed","bad":"x\ry"}}}"#, "{}")
+    assert req.url == "https://generativelanguage.googleapis.com/v1beta/models"
+    assert zoaholic.json.text(req.headers, "x-goog-api-key") == "fixture"
+    assert zoaholic.json.text(req.headers, "safe") == "allowed"
+    assert !req.headers.contains("blocked")
+    assert !req.headers.contains("bad")
+    let res = channel_result(path, req, 200, r#"{"models":[{"name":"models/test"},{"name":"models/test"},{"id":"other"}]}"#, 100)
+    assert zoaholic.json.get(res.body, "models") == r#"["test","other"]"#
+    assert channel_result(path, req, 200, "{}", 10).status == 502
+    assert channel_result(path, req, 403, "hidden", 10).status == 403
+    assert !channel_request(path, r#"{"base_url":"file:///dev/null"}"#, "{}").error.is_empty()
+    assert !channel_request(path, r#"{"api_key":"a\nb"}"#, "{}").error.is_empty()
+}
+
+test "balance queries support presets, overrides, and bounded arithmetic" {
+    let path = "/v1/channels/balance"
+    let req = channel_request(path, r#"{"base_url":"https://gateway.invalid/v1","api_key":"sample","preferences":{"balance":{"template":"new-api","mapping":{"available":"eval: (data.totalQuota - data.usedQuota) * 2"}}}}"#, "{}")
+    assert req.url == "https://gateway.invalid/api/usage/token"
+    assert zoaholic.json.text(req.headers, "Authorization") == "Bearer sample"
+    let result = channel_result(path, req, 200, r#"{"data":{"totalQuota":80,"usedQuota":"60"}}"#, 5)
+    assert zoaholic.json.number(result.body, "available", -1.0) == 40.0
+    assert zoaholic.json.number(result.body, "percent", -1.0) == 50.0
+    assert !result.body.contains("sample")
+    assert mapped_value("{}", "eval:1 / 0").is_empty()
+    assert mapped_value("{}", "eval:read(2)").is_empty()
+    assert mapped_value("{}", "eval:(1+2").is_empty()
+    let detected = channel_request(path, r#"{"base_url":"https://api.deepseek.com/v1"}"#, "{}")
+    assert detected.url == "https://api.deepseek.com/user/balance"
+    let upstream = r#"{"balance_infos":[{"total_balance":"23.75","currency":"CNY"}]}"#
+    let quota = channel_result(path, detected, 200, upstream, 10)
+    assert zoaholic.json.number(quota.body, "available", -1.0) == 23.75
+    assert zoaholic.json.text(quota.body, "currency") == "CNY"
+    assert !channel_request(path, r#"{"base_url":"https://gateway.invalid/deepseek.com"}"#, "{}").error.is_empty()
+}
+
+test "model discovery omits secrets for public endpoints and rejects unsigned AWS probes" {
+    let path = "/v1/channels/fetch_models"
+    let fal = channel_request(path, r#"{"engine":"fal","api_key":"private","preferences":{"headers":{"Extra":"private"}}}"#, "{}")
+    assert fal.url == "https://fal.ai/api/models?limit=1000&page=1"
+    assert fal.headers == "{}"
+    let list = channel_result(path, fal, 200, r#"{"items":[{"id":"one"},{"id":"two"}]}"#, 0)
+    assert list.body == r#"{"models":["one","two"]}"#
+    for route in [path, "/v1/channels/balance"] {
+        let aws = channel_request(route, r#"{"engine":"aws","api_key":"id:secret"}"#, "{}")
+        assert !aws.error.is_empty()
+        assert aws.url.is_empty()
+        assert aws.headers == "{}"
+    }
+}
+
+test "only Responses and Codex expose the upstream WebSocket opt-in" {
+    let list = channel_list()
+    let enabled: u64 = 0
+    for channel in zoaholic.json.items(zoaholic.json.get(list.body, "channels")) {
+        let engine = zoaholic.json.text(channel, "id")
+        let prefs = zoaholic.json.get(channel, "preference_toggles")
+        if engine == "openai-responses" || engine == "codex" {
+            assert prefs.contains("websocket")
+            enabled += 1
+        } else {
+            assert !prefs.contains("websocket")
+        }
+    }
+    assert enabled == 2
+}
+
+test "console probes never send gateway credentials upstream" {
+    for path in ["/v1/channels/test", "/v1/channels/fetch_models", "/v1/channels/balance"] {
+        for data in [
+            r#"{"api_key":"fixture-root","model":"example"}"#,
+            r#"{"api_key":"static:fixture-leaf","model":"example"}"#,
+            r#"{"provider_snapshot":{"api":["!old",{"fixture-leaf":"label"}]},"model":"example"}"#,
+            r#"{"model":"example","preferences":{"headers":{"Authorization":"Bearer fixture-root"}}}"#,
+            r#"{"model":"fixture-leaf","api_key":"other"}"#,
+            r#"{"model":"example","base_url":"https://gateway.invalid/v1?key=fixture-root"}"#
+        ] {
+            let request = channel_request(path, data, CONTROL_FIXTURE)
+            assert request.blocked
+            assert request.url.is_empty()
+            assert !request.error.contains("fixture")
+            assert channel_result(path, request, 0, "", 0).status == 400
+        }
+    }
+    let body = r#"{"preferences":{"balance":{"endpoint":"https://provider.invalid/payment?key=fixture-root"}}}"#
+    assert channel_request("/v1/channels/balance", body, CONTROL_FIXTURE).blocked
+    let model = r#"{"api_key":"ordinary","model":"external","upstream_model":"fixture-leaf"}"#
+    assert channel_request("/v1/channels/test", model, CONTROL_FIXTURE).blocked
+}
+
+test "native channel controls expose regional options without overriding the selected AWS region" {
+    let channels = zoaholic.json.items(zoaholic.json.get(channel_list().body, "channels"))
+    let count: u64 = 0
+    for channel in channels {
+        let id = zoaholic.json.text(channel, "id")
+        let settings = zoaholic.json.get(channel, "preference_toggles")
+        if id == "cloudflare" { assert settings.contains("cf_account_id"); count += 1 }
+        if id.starts_with("vertex-") { assert settings.contains("location") && settings.contains("project_id"); count += 1 }
+        if id == "gemini-cli" || id == "antigravity" { assert settings.contains("project_id"); count += 1 }
+        if id == "aws" { assert settings.contains("aws_region"); count += 1 }
+    }
+    assert count == 6
+    let body = r#"{"engine":"aws","api_key":"pair:sample","model":"sample","preferences":{"aws_region":"us-west-2"}}"#
+    let request = channel_request("/v1/channels/test", body, "{}")
+    assert request.error.is_empty()
+    assert zoaholic.json.text(request.provider, "base_url").is_empty()
+    assert zoaholic.json.text(zoaholic.json.get(request.provider, "preferences"), "aws_region") == "us-west-2"
+}
+
+test "admin probes prefer channel proxies and propagate the global proxy when unspecified" {
+    let config = r#"{"preferences":{"proxy":"socks5h://global.invalid:1080"}}"#
+    for path in ["/v1/channels/test", "/v1/channels/fetch_models", "/v1/channels/balance"] {
+        let body = r#"{"base_url":"https://api.deepseek.com/v1","api_key":"upstream","model":"one"}"#
+        let global = channel_request(path, body, config)
+        assert global.error.is_empty()
+        assert global.proxy == "socks5h://global.invalid:1080"
+        let direct = zoaholic.json.set(body, "proxy", zoaholic.json.quote("http://fallback.invalid:3128"))
+        assert channel_request(path, direct, config).proxy == "http://fallback.invalid:3128"
+        let settings = zoaholic.json.set(direct, "preferences", r#"{"proxy":"https://channel.invalid/"}"#)
+        let selected = channel_request(path, settings, config)
+        assert selected.proxy == "https://channel.invalid/"
+        assert !selected.headers.contains("channel.invalid")
+        assert !selected.payload.contains("channel.invalid")
+        if path == "/v1/channels/test" {
+            assert zoaholic.json.text(zoaholic.json.get(selected.provider, "preferences"), "proxy") == selected.proxy
+        }
+        let blank = zoaholic.json.set(body, "preferences", r#"{"proxy":"  "}"#)
+        assert channel_request(path, blank, config).proxy == "socks5h://global.invalid:1080"
+    }
+    let fal = channel_request("/v1/channels/fetch_models", r#"{"engine":"fal"}"#, config)
+    assert fal.proxy == "socks5h://global.invalid:1080"
+}
+
+test "invalid proxy endpoints fail without leaking credentials or falling back to direct requests" {
+    for protocol in ["http", "https", "socks4", "socks4a", "socks5", "socks5h"] {
+        assert valid_proxy("$protocol://relay.invalid:1080")
+    }
+    assert valid_proxy("http://[::1]:3128")
+    for invalid in ["file:///tmp", "localhost:1234", "http://", "http:///relay.invalid",
+                    "https://relay.invalid/api", "https://relay.invalid:0", "https://relay.invalid:65536",
+                    "https://relay.invalid:foo", "https://relay.invalid#", "socks://relay.invalid",
+                    "https://relay.invalid?proxy", "http://{key}.invalid", "https://%7Bkey%7D.invalid",
+                    "https://relay.invalid%0d%0a", "https://relay.invalid\n", "https://relay.invalid:"] {
+        let body = zoaholic.json.set(r#"{"api_key":"private"}"#, "proxy", zoaholic.json.quote(invalid))
+        let probe = channel_request("/v1/channels/fetch_models", body, "{}")
+        assert probe.blocked
+        assert probe.url.is_empty() && probe.proxy.is_empty()
+        assert !probe.error.contains("private") && !probe.error.contains(invalid)
+    }
+    let global = r#"{"preferences":{"proxy":"relay.invalid"}}"#
+    let rejected = channel_request("/v1/channels/balance", "{}", global)
+    assert rejected.blocked
+    assert channel_result("/v1/channels/balance", rejected, 0, "", 0).status == 400
+    assert channel_request("/v1/channels/test", r#"{"preferences":{"proxy":{}}}"#, "{}").blocked
+    assert channel_request("/v1/channels/fetch_models", r#"{"proxy":"https://fixture-root"}"#, CONTROL_FIXTURE).blocked
+}

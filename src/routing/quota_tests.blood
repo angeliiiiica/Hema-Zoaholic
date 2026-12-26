@@ -1,0 +1,228 @@
+namespace zoaholic.routing
+
+priv fn one_key(prefs: str) -> str {
+    let key = zoaholic.json.set(r#"{"id":"caller","api":"fixture"}"#, "preferences", prefs)
+    let base = r#"{"providers":[{"provider":"p","model":["m","n","model-a","model-b"]}]}"#
+    zoaholic.json.set(base, "api_keys", zoaholic.json.array([key]))
+}
+
+priv fn admit_test(mut state: State, config: str, ip: str, model: str, now: i64) -> i32 {
+    let access = authenticate(config, "fixture", ip)
+    plan(mut state, config, access, Request { model: model.clone() }, now).status
+}
+
+priv fn caller_status(state: State, config: str, metric: str, now: i64) -> f64 {
+    let data = zoaholic.json.get(quota_status(state, config, now), "quota_states")
+    let row = zoaholic.json.get(zoaholic.json.get(data, "fixture"), metric)
+    zoaholic.json.number(row, "current", -1.0)
+}
+
+test "request quota checks an entire ancestry atomically; failed siblings never debit the root or global bucket" {
+    let config = r#"{"api_keys":[{"id":"root","api":"parent","preferences":{"quota":{"request":"2/min"}}},{"id":"one","api":"first","parent_id":"root","preferences":{"quota":{"request":"1/min"}}},{"id":"two","api":"second","parent_id":"root"},{"id":"other","api":"unrelated"}],"providers":[{"provider":"p","model":["m"]}],"preferences":{"quota":{"request":"3/min"}}}"#
+    let state = new_state()
+    assert validate(config).is_empty()
+    assert test_plan(mut state, config, "first", "m", 10).status == 200
+    assert test_plan(mut state, config, "first", "m", 20).status == 429
+    assert test_plan(mut state, config, "second", "m", 30).status == 200
+    assert test_plan(mut state, config, "parent", "m", 40).status == 429
+    assert test_plan(mut state, config, "unrelated", "m", 50).status == 200
+    assert test_plan(mut state, config, "unrelated", "m", 60).status == 429
+    assert test_plan(mut state, config, "first", "m", 60010).status == 200
+}
+
+test "fixed and permanent limits persist without credentials or IPs, isolate reset, and preserve a rotated identity" {
+    let config = one_key(r#"{"quota":{"request":"2/min:fixed","token":"10/inf","cost":"3/day:fixed","ip:max":"1/hour:fixed"}}"#)
+    let state = new_state()
+    let auth = authenticate(config, "fixture", "192.0.2.1")
+    assert admit_test(mut state, config, "192.0.2.1", "m", 1000) == 200
+    settle_usage(mut state, auth, "m", 6, 4, 1.25, 2000)
+    assert caller_status(state, config, "key:token:default", 2001) == 10.0
+    assert caller_status(state, config, "key:cost:default", 2001) == 1.25
+    let snapshot = save_state(state)
+    assert !snapshot.contains("fixture") && !snapshot.contains("192.0.2.1")
+    let restored = load_state(config, snapshot, 3000)
+    assert test_plan(mut restored, config, "fixture", "m", 3100).status == 429
+    assert caller_status(restored, config, "key:unique_ip:default", 3200) == 1.0
+    assert reset_quota(mut restored, config, "fixture", "unknown", 3300).is_empty()
+    let result = reset_quota(mut restored, config, "fixture", "key:token:default", 3300)
+    assert zoaholic.json.flag(result, "success", false)
+    assert caller_status(restored, config, "key:token:default", 3400) == 0.0
+    assert caller_status(restored, config, "key:cost:default", 3400) == 1.25
+    assert admit_test(mut restored, config, "192.0.2.9", "m", 3500) == 429
+    assert test_plan(mut restored, config, "fixture", "m", 3600).status == 200
+    let changed = config.replace("fixture", "rotated")
+    let again = load_state(changed, save_state(restored), 4000)
+    assert test_plan(mut again, changed, "rotated", "m", 4100).status == 429
+    assert test_plan(mut again, changed, "rotated", "m", 61000).status == 200
+}
+
+test "sliding request windows expire at their event boundaries and do not survive restart" {
+    let config = one_key(r#"{"quota":{"default":"1/s,2/5s"}}"#)
+    let state = new_state()
+    assert test_plan(mut state, config, "fixture", "m", 10).status == 200
+    assert test_plan(mut state, config, "fixture", "m", 1009).status == 429
+    assert test_plan(mut state, config, "fixture", "m", 1010).status == 200
+    assert test_plan(mut state, config, "fixture", "m", 3000).status == 429
+    assert test_plan(mut state, config, "fixture", "m", 5010).status == 200
+    let fresh = load_state(config, save_state(state), 5020)
+    assert test_plan(mut fresh, config, "fixture", "m", 5030).status == 200
+}
+
+test "scoped usage windows support distinct IPs, input, output, per-IP cost and model rules" {
+    let config = one_key(r#"{"quota":{"ip:cost":"1/5s","token_out":"4/hour","token_in:model":"2/min","ip:max":"2/5s","model-b":"1/min"}}"#)
+    let state = new_state()
+    let ip = "192.0.2.11"
+    let key = authenticate(config, "fixture", ip)
+    assert admit_test(mut state, config, ip, "model-b", 1) == 200
+    settle_usage(mut state, key, "model-b", 2, 1, 1.0, 2)
+    assert admit_test(mut state, config, ip, "m", 3) == 429
+    assert admit_test(mut state, config, "192.0.2.12", "model-a", 4) == 429
+    assert admit_test(mut state, config, "192.0.2.12", "m", 4) == 200
+    assert admit_test(mut state, config, "192.0.2.13", "m", 5) == 429
+    assert admit_test(mut state, config, ip, "m", 5002) == 200
+    settle_usage(mut state, key, "m", 0, 3, 0.0, 5003)
+    assert admit_test(mut state, config, ip, "m", 5004) == 429
+    assert caller_status(state, config, "model:request:model-b", 5005) == 1.0
+}
+
+test "dimensional quota uses CIDR and model glob filters with per-model and per-IP scopes" {
+    let config = one_key(r#"{"quota_rules":[{"id":"r","group_by":["model","ip"],"where":{"model":"model-[a-z]","ip":"192.0.2.0/24"},"measure":"request","aggregate":"count","limit":"1/10s"},{"id":"d","group_by":["model"],"measure":"ip","limit":"2/day:fixed"}]}"#)
+    assert validate(config).is_empty()
+    let state = new_state()
+    assert admit_test(mut state, config, "192.0.2.1", "model-a", 10) == 200
+    assert admit_test(mut state, config, "192.0.2.1", "model-a", 11) == 429
+    assert admit_test(mut state, config, "192.0.2.1", "model-b", 12) == 200
+    assert admit_test(mut state, config, "192.0.2.2", "model-a", 13) == 200
+    assert admit_test(mut state, config, "192.0.2.3", "model-a", 14) == 429
+    assert admit_test(mut state, config, "198.51.100.1", "model-b", 15) == 200
+    assert admit_test(mut state, config, "198.51.100.1", "model-b", 16) == 200
+    assert caller_status(state, config, "rule:r", 20) == 1.0
+    assert caller_status(state, config, "rule:d", 20) == 2.0
+    assert !reset_quota(mut state, config, "fixture", "rule:r", 30).is_empty()
+    assert admit_test(mut state, config, "192.0.2.1", "model-a", 31) == 200
+    assert caller_status(state, config, "rule:d", 32) == 2.0
+}
+
+test "validation rejects ambiguous policies, malformed limits, IPs, timeouts and duplicate rules" {
+    for invalid in [
+        r#"{"quota":{"token":"-1/day"}}"#,
+        r#"{"quota":{"request":"2/0s"}}"#,
+        r#"{"quota":{"cost":"1/unknown"}}"#,
+        r#"{"rate_limit":{"default":true}}"#,
+        r#"{"quota_rules":[{"measure":"ip","group_by":["ip"],"limit":"1/s"}]}"#,
+        r#"{"quota_rules":[{"id":"same","limit":"1/s"},{"id":"same","limit":"2/s"}]}"#,
+        r#"{"quota_rules":[{"measure":"request","aggregate":"sum","limit":"1/s"}]}"#,
+        r#"{"model_timeout":0}"#,
+        r#"{"keepalive_interval":0.5}"#,
+        r#"{"header_timeout":{"Model":1,"model":2}}"#,
+        r#"{"virtual_models":{"v":{"chain":true}}}"#,
+        r#"{"headers":{"bad":"a\r\nb"}}"#,
+    ] {
+        let config = zoaholic.json.set("{}", "preferences", invalid)
+        assert !validate(config).is_empty()
+    }
+    assert !validate(r#"{"ip_blacklist":["bad"]}"#).is_empty()
+    assert !validate(r#"{"providers":[{"provider":"p","provider":"q"}]}"#).is_empty()
+    assert validate(one_key(r#"{"quota":{"token":"10K/day:fixed","cost":"0.01/forever"},"rate_limit":"5/rpm","keepalive_interval":0}"#)).is_empty()
+}
+
+test "legacy credits and zero limits reject exhausted accounts" {
+    let config = one_key(r#"{"credits":0.5}"#)
+    let state = new_state()
+    let access = authenticate(config, "fixture", "")
+    settle_usage(mut state, access, "m", 0, 1, 0.5, 1)
+    assert test_plan(mut state, config, "fixture", "m", 2).status == 429
+    assert !quota_status(state, config, 3).contains(r#""enabled":true"#)
+    assert test_plan(mut state, one_key(r#"{"quota":{"token":"0/day"}}"#), "fixture", "m", 3).status == 429
+}
+
+priv const POOL_QUOTA: str = r#"{"api_keys":[{"id":"caller","api":"fixture"}],"providers":[{"provider":"relay","api":[{"upstream-main":"label"}],"model":["m"],"preferences":{"api_key_rate_limit":"1/min:fixed"},"sub_channels":[{"engine":"claude","model":["shared"]},{"engine":"gemini","api":["upstream-other"],"model":["private"]}]}]}"#
+
+test "fixed upstream windows survive restarts for shared and separate sub-channel credentials" {
+    let state = new_state()
+    let parent = test_plan(mut state, POOL_QUOTA, "fixture", "m", 1000).routes[0]
+    let shared = test_plan(mut state, POOL_QUOTA, "fixture", "shared", 1000).routes[0]
+    let other = test_plan(mut state, POOL_QUOTA, "fixture", "private", 1000).routes[0]
+    assert begin(mut state, parent, 1000) && !begin(mut state, shared, 1001)
+    assert begin(mut state, other, 2000)
+    let snapshot = save_state(state)
+    assert !snapshot.contains("upstream-main") && !snapshot.contains("upstream-other")
+    let restored = load_state(POOL_QUOTA, snapshot, 3000)
+    assert !begin(mut restored, parent, 3001) && !begin(mut restored, shared, 3002)
+    assert !begin(mut restored, other, 3003)
+    assert begin(mut restored, shared, 61000)
+    assert !begin(mut restored, other, 61999) && begin(mut restored, other, 62000)
+    let expired = load_state(POOL_QUOTA, snapshot, 62000)
+    assert begin(mut expired, parent, 62000) && begin(mut expired, other, 62000)
+}
+
+test "permanent upstream allowance survives temporary disablement and never follows a replaced credential" {
+    let cfg = POOL_QUOTA.replace("1/min:fixed", "1/inf")
+    let state = new_state()
+    let active = test_plan(mut state, cfg, "fixture", "m", 10).routes[0]
+    assert begin(mut state, active, 10)
+    let snapshot = save_state(state)
+    for disabled in [
+        cfg.replace("upstream-main", "!upstream-main"),
+        cfg.replace(r#""provider":"relay""#, r#""provider":"relay","enabled":false"#),
+    ] {
+        let offline = load_state(disabled, snapshot, 20)
+        assert test_plan(mut offline, disabled, "fixture", "m", 21).routes.is_empty()
+        reconcile(mut offline, cfg)
+        assert !begin(mut offline, active, 22)
+        reconcile(mut state, disabled)
+        reconcile(mut state, cfg)
+        assert !begin(mut state, active, 23)
+    }
+    let changed = cfg.replace("upstream-main", "upstream-new")
+    let restored = load_state(changed, snapshot, 30)
+    assert restored.buckets.len() == 0
+    let replacement = test_plan(mut restored, changed, "fixture", "m", 30).routes[0]
+    assert begin(mut restored, replacement, 31)
+    reconcile(mut state, changed)
+    assert state.buckets.len() == 0 && begin(mut state, replacement, 32)
+}
+
+test "fixed upstream token windows persist by model while sliding windows remain process-local" {
+    let cfg = r#"{"api_keys":[{"api":"fixture"}],"providers":[{"provider":"relay","api":"remote-token","model":["m","n","other"],"preferences":{"api_key_rate_limit":{"m":"4/tpm:fixed","n":"1/min:fixed","default":"1/min"}}}]}"#
+    let state = new_state()
+    let first = test_plan(mut state, cfg, "fixture", "m", 10).routes[0]
+    let second = test_plan(mut state, cfg, "fixture", "n", 10).routes[0]
+    let sliding = test_plan(mut state, cfg, "fixture", "other", 10).routes[0]
+    assert begin(mut state, first, 10)
+    upstream_usage(mut state, first, 3, 1, 11)
+    assert !begin(mut state, first, 12)
+    assert begin(mut state, sliding, 13) && !begin(mut state, sliding, 14)
+    let restored = load_state(cfg, save_state(state), 20)
+    assert !begin(mut restored, first, 20)
+    assert begin(mut restored, second, 21) && begin(mut restored, sliding, 22)
+    assert begin(mut restored, first, 60011)
+}
+
+test "late settlements cannot recreate removed caller or upstream quotas" {
+    let cfg = r#"{"api_keys":[{"id":"earlier","api":"fixture","preferences":{"quota":{"token":"20/inf"}}}],"providers":[{"provider":"relay","api":"upstream-main","model":["m"],"preferences":{"api_key_rate_limit":"20/tpm:fixed","key_rules":[{"match":{"status":[401]},"duration":-1}]}}],"preferences":{"quota":{"token":"50/inf"}}}"#
+    let state = load_state(cfg, "", 10)
+    let caller = authenticate(cfg, "fixture", "")
+    let route = test_plan(mut state, cfg, "fixture", "m", 10).routes[0]
+    assert begin(mut state, route, 11)
+    upstream_usage(mut state, route, 2, 1, 12)
+    settle_usage(mut state, caller, "m", 2, 1, 0.0, 12)
+    assert state.buckets.len() == 3
+    let _ = failed(mut state, route, 401, "", 13)
+    let snapshot = save_state(state)
+    let changed = cfg.replace("earlier", "new-id").replace("upstream-main", "upstream-replacement")
+    reconcile(mut state, changed)
+    assert state.buckets.len() == 1 && state.pauses.len() == 0
+    upstream_usage(mut state, route, 1, 1, 14)
+    settle_usage(mut state, caller, "m", 1, 1, 0.0, 14)
+    let _ = failed(mut state, route, 401, "", 15)
+    assert state.buckets.len() == 1 && state.pauses.len() == 0
+    for id in state.buckets.keys_view() {
+        assert state.buckets.lookup(id) is .Some(bucket) && bucket.owner == "@global" && bucket.total == 5.0
+    }
+    let restored = load_state(changed, snapshot, 20)
+    assert restored.buckets.len() == 1 && restored.pauses.len() == 0
+    reconcile(mut restored, cfg)
+    assert test_plan(mut restored, cfg, "fixture", "m", 21).status == 200
+    assert caller_status(restored, cfg, "key:token:default", 22) == 0.0
+}

@@ -1,0 +1,385 @@
+namespace zoaholic.routing
+
+/// A request owns a snapshot of its effective policies. Do not serialize this
+/// object. Only key_id and ancestors belong in the request log.
+@derive(Default)
+pub struct Access {
+    pub status: i32 = 403
+    pub error: str = "Invalid or missing API key"
+    pub key_id: str = ""
+    pub ancestors: str = "[]"
+    pub admin: bool = false
+    priv chain: Vec<Policy> = []
+    priv global_prefs: str = "{}"
+    priv client_ip: str = ""
+    priv byok: str = ""
+    priv delegated_limits: Vec<Limit> = []
+}
+
+priv struct Policy {
+    priv id: str
+    priv groups: Vec<str>
+    priv models: Vec<str>
+    priv exclusions: Vec<str>
+    priv blocked: Vec<str>
+    priv prefs: str
+    priv delegate: str = ""
+}
+
+priv struct Key {
+    priv id: str
+    priv parent: str
+    priv token: str
+    priv raw: str
+}
+
+priv struct Forest {
+    priv keys: Vec<Key> = []
+    priv index: Map<str, u64> = Map.new()
+    priv error: str = ""
+}
+
+priv fn is_object(raw: str) -> bool { raw.starts_with("{") }
+priv fn is_array(raw: str) -> bool { raw.starts_with("[") }
+priv fn absent(raw: str) -> bool { raw.is_empty() || raw == "null" }
+
+priv fn lower(value: str) -> str { std.text.ascii_lower_str(value.trim()) }
+
+priv fn single_or_array(raw: str) -> Vec<str> {
+    if absent(raw) { return [] }
+    if is_array(raw) { return zoaholic.json.items(raw) }
+    [raw.clone()]
+}
+
+priv fn texts(raw: str) -> Vec<str> {
+    let values: Vec<str> = []
+    for item in single_or_array(raw) {
+        let value = zoaholic.json.unquote(item).trim()
+        if !value.is_empty() { values.push(value) }
+    }
+    values
+}
+
+priv fn list_values(raw: str) -> Vec<str> {
+    let values: Vec<str> = []
+    for item in texts(raw) {
+        for part in item.replace("\r", "\n").replace(",", "\n").lines() {
+            let text = part.trim()
+            if !text.is_empty() { values.push(text) }
+        }
+    }
+    values
+}
+
+priv fn bool_text(value: str) -> bool {
+    value == "true" || value == "1" || value == "yes" || value == "on"
+}
+
+priv fn enabled(obj: str) -> bool {
+    let raw = zoaholic.json.get(obj, "enabled")
+    absent(raw) || raw == "true" || raw == "1" || bool_text(lower(zoaholic.json.unquote(raw)))
+}
+
+priv fn groups_for(obj: str, provider: bool) -> Vec<str> {
+    let raw = zoaholic.json.get(obj, "groups")
+    if absent(raw) { raw = zoaholic.json.get(obj, "group") }
+    if absent(raw) { raw = zoaholic.json.get(zoaholic.json.get(obj, "preferences"), "group") }
+    let groups = texts(raw)
+    if absent(raw) || (provider && groups.is_empty()) { return ["default"] }
+    groups
+}
+
+priv fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 191 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '_' || b == '-') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_token(token: str, maximum: u64 = 8192) -> bool {
+    if token.is_empty() || token.len() > maximum || token == "*" { return false }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if b <= 32 || b >= 127 || b == ',' { return false }
+    }
+    true
+}
+
+priv fn valid_blacklist(raw: str) -> bool {
+    for item in single_or_array(raw) {
+        if !item.starts_with("\"") { return false }
+    }
+    for rule in list_values(raw) {
+        if !zoaholic.security.valid_network(rule) { return false }
+    }
+    true
+}
+
+priv fn allowed_ip(raw: str, ip: str) -> bool {
+    if !valid_blacklist(raw) { return false }
+    for rule in list_values(raw) {
+        if (try std.sys.IpAddr.parse(ip)).is_err() || zoaholic.security.in_network(ip, rule) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn global_allowed(config: str, ip: str) -> bool {
+    allowed_ip(zoaholic.json.get(config, "ip_blacklist"), ip)
+}
+
+/// Add stable legacy IDs without copying inherited fields into the stored
+/// child key. Never convert an invalid key collection to a valid empty one.
+pub fn normalize(config: str) -> str {
+    let raw = zoaholic.json.get(config, "api_keys")
+    if !is_array(raw) { return config.clone() }
+    let rows: Vec<str> = []
+    let changed = false
+    for row in zoaholic.json.items(raw) {
+        let api = zoaholic.json.text(row, "api")
+        let key = row.clone()
+        if api != api.trim() {
+            key = zoaholic.json.set(key, "api", zoaholic.json.quote(api.trim()))
+            changed = true
+        }
+        if !api.trim().is_empty() && zoaholic.json.get(row, "id").is_empty() {
+            key = zoaholic.json.set(key, "id", zoaholic.json.quote(zoaholic.security.legacy_id(api.trim())))
+            changed = true
+        }
+        rows.push(key)
+    }
+    if changed { zoaholic.json.set(config, "api_keys", zoaholic.json.array(rows)) } else { config.clone() }
+}
+
+/// Every configured node must belong to a well-formed tree. Color each path
+/// iteratively so even a very deep parent chain cannot exhaust the stack.
+priv fn forest(config: str) -> Forest {
+    let raw_keys = zoaholic.json.get(config, "api_keys")
+    if !raw_keys.is_empty() && !is_array(raw_keys) { return Forest { error: "api_keys must be an array" } }
+    let tree = Forest {}
+    let tokens: Set<str> = Set.new()
+    for row in zoaholic.json.items(raw_keys) {
+        let token = zoaholic.json.text(row, "api").trim()
+        if !valid_token(token) || !tokens.insert(token.clone()) {
+            return Forest { error: "API credentials must be valid and unique" }
+        }
+        let id = if zoaholic.json.get(row, "id").is_empty() {
+            zoaholic.security.legacy_id(token)
+        } else { zoaholic.json.text(row, "id") }
+        if !valid_id(id) || tree.index.contains(id) {
+            return Forest { error: "Invalid or duplicate API key id" }
+        }
+        let parent = zoaholic.json.text(row, "parent_id")
+        if !absent(zoaholic.json.get(row, "parent_id")) && !valid_id(parent) {
+            return Forest { error: "Invalid API key parent_id" }
+        }
+        if !valid_blacklist(zoaholic.json.get(row, "ip_blacklist")) {
+            return Forest { error: "Invalid API key ip_blacklist" }
+        }
+        tree.index.insert(id.clone(), tree.keys.len())
+        tree.keys.push(Key { id, parent, token, raw: row.clone() })
+    }
+    let color: Vec<u8> = Vec.filled(tree.keys.len(), 0)
+    for i in 0..tree.keys.len() {
+        if color[i] == 2 { continue }
+        let path: Vec<u64> = []
+        let current = i
+        while color[current] != 2 {
+            if color[current] == 1 { return Forest { error: "API key hierarchy contains a cycle" } }
+            color[current] = 1
+            path.push(current)
+            let parent = tree.keys[current].parent
+            if parent.is_empty() { break }
+            let .Some(next) = tree.index.lookup(parent) else {
+                return Forest { error: "API key parent does not exist" }
+            }
+            current = next
+        }
+        for slot in path { color[slot] = 2 }
+    }
+    tree
+}
+
+priv fn ancestry(tree: Forest, slot: u64) -> Vec<u64> {
+    let path: Vec<u64> = []
+    let current = slot
+    while current < tree.keys.len() && path.len() < tree.keys.len() {
+        path.push(current)
+        let .Some(next) = tree.index.lookup(tree.keys[current].parent) else { break }
+        current = next
+    }
+    path.reverse()
+    path
+}
+
+priv fn public_fields(obj: str) -> str {
+    let result = obj.clone()
+    for field in zoaholic.json.fields(obj) {
+        if field.key.starts_with("_") { result = zoaholic.json.remove(result, field.key) }
+    }
+    result
+}
+
+/// Merge one generation. Identity, role, activation and private preferences
+/// are never inherited. Nested preference values replace whole values.
+priv fn inherit(prev: str, key: Key) -> str {
+    let base = prev.clone()
+    if !base.is_empty() {
+        for item in ["api", "id", "parent_id", "name", "role", "enabled"] {
+            base = zoaholic.json.remove(base, item)
+        }
+    }
+    let prefs = zoaholic.json.get(base, "preferences")
+    if is_object(prefs) {
+        for item in ["created_at", "name", "group"] { prefs = zoaholic.json.remove(prefs, item) }
+    } else { prefs = "{}" }
+    let row = public_fields(key.raw)
+    let local = zoaholic.json.get(row, "preferences")
+    if is_object(local) { prefs = zoaholic.json.merge(prefs, public_fields(local)) }
+    let result = if base.is_empty() { row.clone() } else { zoaholic.json.merge(base, row) }
+    result = zoaholic.json.set(result, "id", zoaholic.json.quote(key.id))
+    result = zoaholic.json.set(result, "api", zoaholic.json.quote(key.token))
+    zoaholic.json.set(result, "preferences", prefs)
+}
+
+/// Resolve each parent exactly once, including when children come first.
+priv fn effective_rows(tree: Forest) -> Vec<str> {
+    let rows: Vec<str> = Vec.filled(tree.keys.len(), "")
+    for slot in 0..tree.keys.len() {
+        if !rows[slot].is_empty() { continue }
+        let path: Vec<u64> = []
+        let cursor = slot
+        while rows[cursor].is_empty() {
+            path.push(cursor)
+            let .Some(parent) = tree.index.lookup(tree.keys[cursor].parent) else { break }
+            cursor = parent
+        }
+        path.reverse()
+        for i in path {
+            let key = tree.keys[i]
+            if tree.index.lookup(key.parent) is .Some(parent) {
+                let row = inherit(rows[parent], key)
+                rows[i] = row
+            } else { rows[i] = inherit("", key) }
+        }
+    }
+    rows
+}
+
+pub fn effective_keys(config: str) -> str {
+    let tree = forest(config)
+    let rows = effective_rows(tree)
+    let output: Vec<zoaholic.json.Field> = []
+    for i in 0..tree.keys.len() {
+        output.push(zoaholic.json.Field {
+            key: tree.keys[i].id.clone(), value: zoaholic.json.remove(rows[i], "api"),
+        })
+    }
+    zoaholic.json.object(output)
+}
+
+priv fn read_policy(row: str) -> Policy {
+    let prefs = zoaholic.json.get(row, "preferences")
+    let model_list = zoaholic.json.get(row, "model")
+    let models: Vec<str> = []
+    if model_list.is_empty() { models.push("all") }
+    for entry in single_or_array(model_list) {
+        if is_object(entry) {
+            for field in zoaholic.json.fields(entry) {
+                models.push(field.key.trim())
+                break
+            }
+        } else {
+            let value = zoaholic.json.unquote(entry).trim()
+            if !value.is_empty() { models.push(value) }
+        }
+    }
+    Policy {
+        id: zoaholic.json.text(row, "id"), groups: groups_for(row, false), models,
+        exclusions: list_values(zoaholic.json.get(prefs, "excluded_models")),
+        blocked: list_values(zoaholic.json.get(prefs, "excluded_channels")), prefs,
+    }
+}
+
+priv fn is_admin(key: Key) -> bool {
+    !key.token.ends_with("*") && lower(zoaholic.json.text(key.raw, "role")) == "admin"
+}
+
+priv fn resolve_access(tree: Forest, slot: u64, config: str, ip: str, byok: str) -> Access {
+    let out = Access {
+        status: 200, error: "", key_id: tree.keys[slot].id.clone(),
+        admin: is_admin(tree.keys[slot]) && byok.is_empty(),
+        global_prefs: zoaholic.json.get(config, "preferences"),
+        client_ip: ip.clone(), byok: byok.clone(),
+    }
+    let ids: Vec<str> = []
+    let row = ""
+    for i in ancestry(tree, slot) {
+        let key = tree.keys[i]
+        if !enabled(key.raw) || !allowed_ip(zoaholic.json.get(key.raw, "ip_blacklist"), ip) {
+            return Access { error: "Access denied by key policy" }
+        }
+        row = inherit(row, key)
+        out.chain.push(read_policy(row))
+        if i != slot { ids.push(key.id.clone()) }
+    }
+    out.ancestors = std.json.encode(ids)
+    out
+}
+
+/// Exact matches precede the longest BYOK template. Reject missing suffixes
+/// here, before they can fall back to a shorter or more permissive template.
+pub fn authenticate(config: str, token: str, ip: str) -> Access {
+    if !valid_token(token) || !global_allowed(config, ip) { return Access {} }
+    let tree = forest(config)
+    if !tree.error.is_empty() { return Access { error: "Invalid API key policy" } }
+    let exact = tree.keys.len()
+    let selected = tree.keys.len()
+    let prefix: u64 = 0
+    for i in 0..tree.keys.len() {
+        let api = tree.keys[i].token
+        if api.ends_with("*") {
+            let len = api.len() - 1
+            if len > prefix && token.starts_with(api[0..len]) {
+                prefix = len
+                selected = i
+            }
+        } else if std.crypto.ct_eq(token, api) { exact = i }
+    }
+    if exact < tree.keys.len() { return resolve_access(tree, exact, config, ip, "") }
+    if selected == tree.keys.len() || prefix >= token.len() || token[prefix..token.len()] == "*" {
+        return Access {}
+    }
+    resolve_access(tree, selected, config, ip, token[prefix..token.len()].clone())
+}
+
+/// Bound a pre-verified administrative session to a configured API key for
+/// data-plane requests. Management itself can recover a disabled static key.
+pub fn admin_access(config: str, ip: str) -> Access {
+    if !global_allowed(config, ip) { return Access {} }
+    let tree = forest(config)
+    for i in 0..tree.keys.len() {
+        if is_admin(tree.keys[i]) { return resolve_access(tree, i, config, ip, "") }
+    }
+    Access {}
+}
+
+pub fn admin_allowed(config: str, ip: str) -> bool {
+    if !global_allowed(config, ip) { return false }
+    let tree = forest(config)
+    if !tree.error.is_empty() { return false }
+    for i in 0..tree.keys.len() {
+        if is_admin(tree.keys[i]) {
+            for slot in ancestry(tree, i) {
+                if !allowed_ip(zoaholic.json.get(tree.keys[slot].raw, "ip_blacklist"), ip) { return false }
+            }
+            break
+        }
+    }
+    true
+}

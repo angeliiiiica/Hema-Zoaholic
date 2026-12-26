@@ -1,0 +1,439 @@
+namespace zoaholic.dialect
+
+priv const MAX_EVENT_BYTES: u64 = 16 * 1024 * 1024
+priv const MAX_RETAINED_BYTES: u64 = 32 * 1024 * 1024
+priv const MAX_PROVISIONAL_BYTES: u64 = 64 * 1024
+priv const MAX_CALLS: u64 = 256
+priv const MAX_CHOICES: u64 = 128
+
+priv struct Flow {
+    index: u64
+    started: bool = false
+    reason: str = ""
+    blocks: Vec<Block> = []
+    calls: Vec<Block> = []
+    argument_deltas: Vec<u64> = []
+    thinking: Thinking = Thinking {}
+}
+
+priv struct Event {
+    name: str = ""
+    prefix: str = ""
+    data: str = ""
+    has_data: bool = false
+    size: u64 = 0
+}
+
+/// One object per upstream attempt. No state, usage or uncommitted frames
+/// are carried across retries. feed_bytes accepts arbitrary transport splits.
+pub struct Stream {
+    pub done: bool = false
+    pub failed: bool = false
+    pub semantic: bool = false
+    pub status: i64 = 200
+    pub usage: Usage = Usage {}
+    priv source: str = ""
+    priv target: str = ""
+    priv model: str = ""
+    priv native: bool = false
+    priv collect: bool = false
+    priv legacy_thinking: bool = false
+    priv claude: ClaudeAssembly = ClaudeAssembly {}
+    priv line: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv after_cr: bool = false
+    priv first_line: bool = true
+    priv event: Event = Event {}
+    priv pending: str = ""
+    priv wire: str = ""
+    priv id: str = ""
+    priv created: i64 = 0
+    priv fallback_id: str = ""
+    priv fallback_time: i64 = 0
+    priv rows: Vec<Flow> = []
+    priv retained: u64 = 0
+    priv sequence: u64 = 0
+    priv opened: bool = false
+    priv block_number: u64 = 0
+    priv part_number: u64 = 0
+    priv item_id: str = ""
+    priv active_kind: str = ""
+    priv active_text: str = ""
+    priv output: Vec<std.json.Value> = []
+    priv terminal_body: str = ""
+    priv seen_items: Vec<u64> = []
+    priv block_count: u64 = 0
+    priv live_tool: bool = false
+    priv trailing: Vec<Block> = []
+}
+
+pub fn stream_with(ctx: Context) -> Stream {
+    Stream {
+        source: ctx.source.clone(), target: ctx.target.clone(), model: ctx.model.clone(),
+        native: ctx.source == ctx.target && !ctx.legacy_thinking, legacy_thinking: ctx.legacy_thinking,
+        fallback_id: ctx.id.clone(), fallback_time: std.num.max(ctx.created, 0i64),
+    }
+}
+
+priv fn resolve_meta(mut s: Stream) {
+    if s.id.is_empty() { s.id = s.fallback_id.clone() }
+    if s.created == 0 { s.created = s.fallback_time }
+}
+
+priv fn sse(event: str, body: std.json.Value) -> str {
+    if event.is_empty() { "data: ${body.encode()}\n\n" }
+    else { "event: ${event}\ndata: ${body.encode()}\n\n" }
+}
+
+priv fn fail_stream(mut s: Stream, code: i64) {
+    if s.done { return }
+    s.failed = true
+    s.done = true
+    s.status = if code >= 400 && code <= 599 { code } else { 502i64 }
+    s.pending = ""
+    if s.collect { return }
+    // Do not echo a provider's raw error body. It can contain credentials,
+    // endpoint names, user input or untrusted SSE field separators.
+    let error = obj([
+        ("message", .Str("Upstream stream failed")), ("type", .Str("upstream_error")), ("code", num(s.status)),
+    ])
+    if s.target == "claude" {
+        s.wire.push(sse("error", obj([("type", .Str("error")), ("error", error)])))
+    } else if s.target == "responses" {
+        s.wire.push(sse("error", obj([
+            ("type", .Str("error")), ("code", .Str("upstream_error")), ("message", .Str("Upstream stream failed")),
+            ("param", .Null), ("status", num(s.status)), ("sequence_number", index_num(s.sequence)),
+        ])))
+    } else { s.wire.push(sse("", obj([("error", error)]))) }
+}
+
+/// Format at most one downstream error if the transport fails mid-event.
+pub fn Stream.abort(mut s: Stream, status: i64) -> str {
+    fail_stream(mut s, status)
+    std.mem.take(mut s.wire)
+}
+
+priv fn reserve_flow(mut s: Stream, index: u64) -> u64 {
+    for i in 0..s.rows.len() { if s.rows[i].index == index { return i } }
+    if s.rows.len() >= MAX_CHOICES { fail_stream(mut s, 502); return 0 }
+    let pos = s.rows.len()
+    s.rows.push(Flow { index })
+    pos
+}
+
+priv fn set_reason(mut s: Stream, index: u64, raw: str) {
+    if s.done || raw.is_empty() { return }
+    let row = reserve_flow(mut s, index)
+    if s.done { return }
+    s.rows[row].reason = stop_reason(raw, !s.rows[row].calls.is_empty())
+}
+
+priv fn meaningful(b: Block) -> bool {
+    if b.kind == "call" { return !b.name.is_empty() || !b.id.is_empty() || !b.text.is_empty() }
+    if b.kind == "image" || b.kind == "file" || b.kind == "audio" { return !b.uri.is_empty() || !b.id.is_empty() }
+    !b.text.is_empty()
+}
+
+priv fn append_collected(mut blocks: Vec<Block>, move b: Block) {
+    if !blocks.is_empty() && (b.kind == "text" || b.kind == "thinking" || b.kind == "refusal") {
+        let last = blocks.len() - 1
+        if blocks[last].kind == b.kind {
+            blocks[last].text.push(b.text)
+            if !b.signature.is_empty() { blocks[last].signature.push(b.signature) }
+            return
+        }
+    }
+    blocks.push(b)
+}
+
+priv fn live_arguments(mut s: Stream, fragment: str) {
+    if fragment.is_empty() { return }
+    if s.target == "claude" { claude_arguments(mut s, fragment) }
+    else { responses_event(mut s, "response.function_call_arguments.delta", "delta", string(fragment)) }
+}
+
+priv fn update_call(mut s: Stream, row: u64, mut b: Block) {
+    let pos = s.rows[row].calls.len()
+    for i in 0..pos {
+        if s.rows[row].calls[i].index == b.index { pos = i; break }
+    }
+    let first = pos == s.rows[row].calls.len()
+    if first {
+        if pos >= MAX_CALLS { fail_stream(mut s, 502); return }
+        if b.id.is_empty() && s.target == "chat" && !s.collect { b.id = "call_$pos" }
+        s.rows[row].calls.push(Block { kind: "call", id: b.id.clone(), index: b.index })
+    } else if !b.id.is_empty() && s.rows[row].calls[pos].id.is_empty() {
+        s.rows[row].calls[pos].id = b.id.clone()
+    }
+    if !b.name.is_empty() { s.rows[row].calls[pos].name.push(b.name) }
+    if !b.signature.is_empty() { s.rows[row].calls[pos].signature = b.signature.clone() }
+    if !b.text.is_empty() && !s.rows[row].argument_deltas.contains(b.index) {
+        s.rows[row].argument_deltas.push(b.index)
+    }
+    if !s.collect && s.target == "chat" {
+        emit_chat_call(mut s, row, pos, b, first)
+    }
+    else {
+        s.rows[row].calls[pos].text.push(b.text)
+        // Chat can split the name across deltas and interleave calls.
+        // Wait for the first argument before fixing the name on the wire.
+        // Emit the first call live and flush the others in order at EOF.
+        if s.collect || pos != 0 || (s.target != "claude" && s.target != "responses") { return }
+        if s.live_tool { live_arguments(mut s, b.text); return }
+        if s.rows[row].calls[pos].name.is_empty() { return }
+        if s.source == "chat" && s.rows[row].calls[pos].text.is_empty() { return }
+        if s.rows[row].calls[pos].id.is_empty() { s.rows[row].calls[pos].id = "call_$pos" }
+        let start = s.rows[row].calls[pos].clone()
+        s.live_tool = true
+        if s.target == "claude" { start_claude_call(mut s, start) }
+        else { start_responses_call(mut s, start) }
+        live_arguments(mut s, start.text)
+    }
+}
+
+// Keep full text only when the requested output requires it (aggregation
+// and Responses terminal snapshots). Chat, Claude and Gemini text delivery
+// has constant memory use across arbitrarily many network chunks.
+priv fn emit_block(mut s: Stream, index: u64, move b: Block) {
+    if s.done { return }
+    if meaningful(b) { s.semantic = true }
+    if s.native { return }
+    let row = reserve_flow(mut s, index)
+    if s.done { return }
+    if row != 0 && (s.target == "claude" || s.target == "responses") { return }
+    resolve_meta(mut s)
+    let after_call = (s.target == "claude" || s.target == "responses") && !s.rows[row].calls.is_empty()
+    if s.collect || after_call || s.target == "responses" || b.kind == "call" {
+        s.retained += b.text.len() + b.id.len() + b.name.len() + b.uri.len() + b.signature.len()
+        if s.retained > MAX_RETAINED_BYTES { fail_stream(mut s, 502); return }
+    }
+    if b.kind == "call" { update_call(mut s, row, mut b); return }
+    if s.collect {
+        let before = s.rows[row].blocks.len()
+        append_collected(mut s.rows[row].blocks, move b)
+        if s.rows[row].blocks.len() > before { s.block_count += 1 }
+        if s.block_count > 16_384 { fail_stream(mut s, 502) }
+        return
+    }
+    if !meaningful(b) { return }
+    if after_call {
+        append_collected(mut s.trailing, move b)
+        if s.trailing.len() > 16_384 { fail_stream(mut s, 502) }
+        return
+    }
+    if s.target == "chat" { emit_chat_block(mut s, row, b) }
+    else if s.target == "claude" { emit_claude_block(mut s, b) }
+    else if s.target == "gemini" { emit_gemini_block(mut s, row, b) }
+    else if s.output.len() >= 16_384 { fail_stream(mut s, 502) }
+    else { emit_responses_block(mut s, b) }
+}
+
+priv fn end_stream(mut s: Stream) {
+    if s.done { return }
+    if s.legacy_thinking { finish_prefill(mut s) }
+    if s.done { return }
+    resolve_meta(mut s)
+    if s.rows.is_empty() { s.rows.push(Flow { index: 0 }) }
+    for row in mut s.rows {
+        row.reason = stop_reason(row.reason, !row.calls.is_empty())
+        for i in 0..row.calls.len() {
+            if row.calls[i].id.is_empty() { row.calls[i].id = "call_$i" }
+            if row.calls[i].text.is_empty() { row.calls[i].text = "{}" }
+        }
+    }
+    if !s.native && !s.collect {
+        if s.target == "chat" { finish_chat(mut s) }
+        else if s.target == "claude" { finish_claude(mut s) }
+        else if s.target == "gemini" { finish_gemini(mut s) }
+        else { finish_responses(mut s) }
+    }
+    s.done = true
+}
+
+priv fn forward_native(mut s: Stream, prefix: str, data: str, terminal: bool) {
+    if !s.native { return }
+    let frame = "${prefix}data: $data\n\n"
+    if !s.semantic && !terminal {
+        if s.pending.len() + frame.len() <= MAX_PROVISIONAL_BYTES { s.pending.push(frame); return }
+        // Very large extensions cannot be held unboundedly before output.
+        s.semantic = true
+    }
+    if !s.pending.is_empty() { s.wire.push(s.pending); s.pending = "" }
+    s.wire.push(frame)
+}
+
+priv fn dispatch_event(mut s: Stream, event: Event) {
+    if s.done { return }
+    if !event.has_data || event.data.is_empty() {
+        if event.name == "error" { fail_stream(mut s, 502) }
+        else if s.native && s.semantic && !event.prefix.is_empty() {
+            s.wire.push(event.prefix)
+            s.wire.push("\n")
+        }
+        return
+    }
+    if event.data.trim() == "[DONE]" {
+        if s.native { forward_native(mut s, event.prefix, "[DONE]", true) }
+        end_stream(mut s)
+        return
+    }
+    let parsed = parse_json(event.data)
+    if !parsed.is_object() {
+        if event.name != "ping" { fail_stream(mut s, 502) }
+        return
+    }
+    let root = provider_payload(node(parsed), s.source)
+    let error = envelope_status(root, event.name, 0)
+    if error != 0 { fail_stream(mut s, error); return }
+    s.usage = extract_usage(root, s.source, s.usage)
+    let kind = fallback(root.text("type"), event.name)
+    // Auxiliary endpoints have their own event names and may terminate at
+    // EOF. Apply the same SSE bounds, error filtering and model aliasing.
+    if s.native && s.source == "passthrough" {
+        if kind != "ping" { s.semantic = true }
+        forward_native(mut s, event.prefix, alias_reply(root, s.source, s.model, false).encode(), false)
+        return
+    }
+    if s.collect && s.source == "claude" && s.target == "claude" && !s.legacy_thinking {
+        s.retained += event.data.len()
+        if s.retained > MAX_RETAINED_BYTES || !assemble_claude_event(mut s, root, kind) {
+            fail_stream(mut s, 502)
+        } else if kind == "message_stop" { end_stream(mut s) }
+        return
+    }
+    let terminal = decode_event(mut s, root, kind)
+    if s.done { return }
+    if s.native {
+        let data = alias_reply(root, s.source, s.model, false).encode()
+        forward_native(mut s, event.prefix, data, terminal)
+    }
+    if terminal { end_stream(mut s) }
+}
+
+priv fn finish_line(mut s: Stream) {
+    let .Some(line) = (try s.line.to_str()).ok() else { fail_stream(mut s, 502); return }
+    s.line.clear()
+    let raw = line
+    if s.first_line {
+        s.first_line = false
+        if raw.len() >= 3 && raw.byte(0) == 239 && raw.byte(1) == 187 && raw.byte(2) == 191 { raw = raw[3..raw.len()].clone() }
+    }
+    if raw.is_empty() {
+        let event = std.mem.replace(mut s.event, Event {})
+        dispatch_event(mut s, event)
+        return
+    }
+    s.event.size += raw.len() + 1
+    if s.event.size > MAX_EVENT_BYTES { fail_stream(mut s, 502); return }
+    let colon = std.text.find_byte_in(raw, 0, raw.len(), 58)
+    let field: view str = raw[0..colon]
+    let at = if colon == raw.len() { colon } else { colon + 1 }
+    if at < raw.len() && raw.byte(at) == 32 { at += 1 }
+    let value: view str = raw[at..raw.len()]
+    if field == "data" {
+        if s.event.has_data { s.event.data.push("\n") }
+        s.event.has_data = true
+        s.event.data.push(value)
+    } else if field == "event" || field == "id" || field == "retry" || field.is_empty() {
+        if field == "event" { s.event.name = value.to_owned() }
+        if s.native { s.event.prefix.push(raw); s.event.prefix.push("\n") }
+    }
+}
+
+/// Frame CR, LF and CRLF before decoding UTF-8. A multi-byte character and
+/// even the CR/LF pair may be split between two independent reads.
+pub fn Stream.feed_bytes(mut s: Stream, chunk: [u8]) -> str {
+    if s.done { return "" }
+    if !(s.native && s.source == "passthrough") && (!supported(s.source) || !supported(s.target)) {
+        return s.abort(502)
+    }
+    let start: u64 = 0
+    for i in 0..chunk.len() {
+        let byte = chunk[i]
+        if s.after_cr {
+            s.after_cr = false
+            if byte == 10 { start = i + 1; continue }
+        }
+        if byte != 10 && byte != 13 { continue }
+        if s.line.len() + (i - start) > MAX_EVENT_BYTES { fail_stream(mut s, 502); break }
+        s.line.push_bytes(chunk[start..i])
+        finish_line(mut s)
+        if s.done { break }
+        s.after_cr = byte == 13
+        start = i + 1
+    }
+    if !s.done && start < chunk.len() {
+        if s.line.len() + (chunk.len() - start) > MAX_EVENT_BYTES { fail_stream(mut s, 502) }
+        else { s.line.push_bytes(chunk[start..chunk.len()]) }
+    }
+    std.mem.take(mut s.wire)
+}
+
+/// Flush a final event even when no blank line followed it. A truncated
+/// stream without a terminal marker or finish reason must not look complete.
+pub fn Stream.finish(mut s: Stream) -> str {
+    if !s.done && !s.line.is_empty() { finish_line(mut s) }
+    if !s.done && (s.event.has_data || !s.event.name.is_empty()) {
+        let event = std.mem.replace(mut s.event, Event {})
+        dispatch_event(mut s, event)
+    }
+    if !s.done {
+        let finished = !s.rows.is_empty() || (s.native && s.source == "passthrough" && s.semantic)
+        for row in s.rows { if row.reason.is_empty() { finished = false } }
+        if !finished { fail_stream(mut s, 502) }
+        else {
+            if s.native { s.wire.push(s.pending); s.pending = "" }
+            end_stream(mut s)
+        }
+    }
+    std.mem.take(mut s.wire)
+}
+
+/// Convert an upstream non-streaming response to the complete, correctly
+/// framed event sequence requested by a streaming client.
+pub fn stream_json_with(body: str, ctx: Context) -> Option<str> {
+    let source = ctx.source
+    let target = ctx.target
+    if !supported(source) || !supported(target) { return .None }
+    let parsed = parse_json(body)
+    let root = provider_payload(node(parsed), source)
+    if source == target && !ctx.legacy_thinking {
+        if native_stream(root, ctx) is .Some(wire) { return .Some(wire) }
+    }
+    let .Some(reply) = read_reply(root, source) else { return .None }
+    let s = stream_with(ctx)
+    s.native = false
+    s.id = reply.id
+    s.created = reply.created
+    s.usage = reply.usage
+    for item in move reply.choices {
+        for part in move item.blocks { accept_block(mut s, item.index, move part) }
+        set_reason(mut s, item.index, item.reason)
+    }
+    end_stream(mut s)
+    if s.failed { .None } else { .Some(s.wire) }
+}
+
+/// Consume SSE for a JSON caller. feed_bytes and finish return no wire
+/// frames in this mode. Read status and usage directly from the Stream,
+/// including errors delivered before an HTTP 200 stream produces output.
+pub fn collector(ctx: Context) -> Stream {
+    let s = stream_with(ctx)
+    s.native = false
+    s.collect = true
+    s
+}
+
+/// Once a terminal marker is received, produce the complete client reply
+/// without waiting for the provider to close its persistent connection.
+pub fn Stream.assembled(s: Stream) -> Option<str> {
+    if !s.collect || !s.done || s.failed { return .None }
+    if s.source == "claude" && s.target == "claude" && !s.legacy_thinking { return finish_claude_assembly(s) }
+    if !s.terminal_body.is_empty() { return .Some(s.terminal_body.clone()) }
+    let reply = Reply { id: s.id.clone(), created: s.created, usage: s.usage }
+    for row in s.rows {
+        let blocks = row.blocks.clone()
+        blocks.append_cloned(row.calls)
+        reply.choices.push(Choice { index: row.index, blocks, reason: row.reason.clone() })
+    }
+    .Some(render_reply(reply, s.target, s.model).encode())
+}

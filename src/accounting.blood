@@ -1,0 +1,109 @@
+namespace zoaholic
+
+/// Persist counters and routing history only. Nothing from request payloads,
+/// authorization headers or upstream error messages belongs in the journal.
+@derive(std.Json)
+priv struct LogEntry {
+    id: i64
+    request_id: str
+    timestamp: i64
+    endpoint: str
+    provider: str
+    provider_key_index: i64
+    model: str
+    upstream_model: str
+    status_code: i32
+    success: bool
+    is_stream: bool
+    api_key_id: str
+    key_ancestor_ids: Vec<str>
+    api_key_name: str
+    api_key_group: str
+    process_time: f64
+    first_response_time: f64
+    prompt_tokens: i64
+    completion_tokens: i64
+    total_tokens: i64
+    cached_tokens: i64
+    cache_creation_tokens: i64
+    reasoning_tokens: i64
+    prompt_price: f64
+    completion_price: f64
+    cost: f64
+    retry_count: u64
+    retry_path: Vec<Attempt>
+}
+
+priv fn elapsed(now: i64, start: i64) -> i64 { std.num.max(0i64, now - start) }
+
+priv fn add_attempt(mut job: Job, status: i32, now: i64) {
+    if job.index >= job.routes.len() { return }
+    let route = job.routes[job.index]
+    job.history.push(Attempt {
+        provider: route.provider.clone(), provider_key_index: route.provider_key_index,
+        status_code: status, success: status >= 200 && status < 300,
+        latency_ms: elapsed(now, job.attempt)
+    })
+}
+
+priv fn key_labels(config: str, id: str) -> (str, str) {
+    for row in zoaholic.json.items(zoaholic.json.get(config, "api_keys")) {
+        if zoaholic.json.text(row, "id") == id {
+            let group = zoaholic.json.text(row, "group")
+            let name = zoaholic.json.text(row, "name")
+            if group.is_empty() {
+                let groups = zoaholic.json.items(zoaholic.json.get(row, "groups"))
+                if !groups.is_empty() { group = zoaholic.json.unquote(groups[0]) }
+            }
+            if name == zoaholic.json.text(row, "api") { name = "" }
+            return (name, group)
+        }
+    }
+    ("", "")
+}
+
+priv fn store_call(job: Job, mut app: App, db: zoaholic.store.Database, code: i32, now: i64)
+    needs { zoaholic.store.SQLite } {
+    if job.purpose != .Gateway { return }
+    let success = code >= 200 && code < 300
+    let usage = job.usage
+    let provider = ""
+    let upstream = ""
+    let key_index: i64 = -1
+    let cost = 0.0
+    let rate = zoaholic.routing.Price {}
+    if !job.routes.is_empty() {
+        let route = job.routes[std.num.min(job.index, job.routes.len() - 1)]
+        provider = route.provider.clone()
+        upstream = route.model.clone()
+        key_index = route.provider_key_index
+        if success || usage.total != 0 {
+            cost = zoaholic.routing.route_cost(route, job.model, usage.input, usage.output, usage.cached, usage.creation)
+            if !cost.is_finite() { cost = 0.0 }
+            rate = zoaholic.routing.route_price(route, job.model)
+            if success {
+                zoaholic.routing.upstream_usage(mut app.state, route, usage.input, usage.output, now)
+            }
+        }
+    }
+    zoaholic.routing.settle_usage(mut app.state, job.access, job.model, usage.input, usage.output, cost, now)
+    let (name, group) = key_labels(app.config, job.access.key_id)
+    let ancestors = std.json.decode<Vec<str>>(job.access.ancestors) ?? []
+    let row = LogEntry {
+        id: app.next_id, request_id: job.id.clone(), timestamp: job.started / 1000,
+        endpoint: job.path.clone(), provider, provider_key_index: key_index, model: job.model.clone(),
+        upstream_model: upstream, status_code: code, success, is_stream: job.stream,
+        api_key_id: job.access.key_id.clone(), key_ancestor_ids: ancestors, api_key_name: name, api_key_group: group,
+        process_time: elapsed(now, job.started).to_f64() / 1000.0,
+        first_response_time: elapsed(job.first, job.started).to_f64() / 1000.0,
+        prompt_tokens: usage.input, completion_tokens: usage.output, total_tokens: usage.total,
+        cached_tokens: usage.cached, cache_creation_tokens: usage.creation, reasoning_tokens: usage.reasoning,
+        prompt_price: rate.prompt, completion_price: rate.completion, cost,
+        retry_count: if job.history.is_empty() { 0 } else { job.history.len() - 1 },
+        retry_path: job.history.clone()
+    }
+    if app.next_id >= std.i64.MAX - 1 { app.healthy = false; return }
+    app.next_id += 1
+    let snapshot = zoaholic.routing.save_state(app.state)
+    if (try db.record(std.json.encode(row), snapshot, app.options.retain)).is_err() { app.healthy = false }
+}

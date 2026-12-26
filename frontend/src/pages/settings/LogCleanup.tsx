@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Search, Trash2 } from 'lucide-react';
 import { PlaneSelect } from '../../components/PlaneSelect';
 import { apiFetch } from '../../lib/api';
+import { useServerCapabilities } from '../../lib/serverCapabilities';
 import { cleanupFields, cleanupPayload, initialCleanup, type CleanupDraft } from './fields';
 
 interface CleanupResult {
@@ -12,6 +13,8 @@ interface CleanupResult {
 }
 
 export function LogCleanup() {
+  const { log_raw_payloads: rawPayloads } = useServerCapabilities();
+  const fields = rawPayloads === false ? { retry_path: cleanupFields.retry_path } : cleanupFields;
   const [draft, setDraft] = useState(initialCleanup);
   const [confirm, setConfirm] = useState('');
   const [running, setRunning] = useState(false);
@@ -31,7 +34,7 @@ export function LogCleanup() {
   async function run(preview: boolean) {
     if (running || (!preview && !confirmed)) return;
     try {
-      const payload = cleanupPayload(draft, preview);
+      const payload = cleanupPayload({ ...draft, fields: draft.fields.filter(field => field in fields) }, preview);
       if (!preview && !window.confirm(`确定${deleting ? '删除符合条件的整条日志' : '清空符合条件的日志字段'}吗？此操作无法撤销。`)) return;
       setRunning(true);
       setResult(undefined);
@@ -77,7 +80,7 @@ export function LogCleanup() {
     </div>
     {deleting ? <p className="sy-danger">本次操作会删除符合条件的整条日志，包括基础统计信息。</p> : <fieldset className="sy-fields">
       <legend>要清空的字段</legend>
-      {Object.entries(cleanupFields).map(([key, label]) => <label className="sy-check" key={key}>
+      {Object.entries(fields).map(([key, label]) => <label className="sy-check" key={key}>
         <input type="checkbox" checked={draft.fields.includes(key)} onChange={e => update({ fields: e.target.checked
           ? [...draft.fields, key] : draft.fields.filter(field => field !== key) })} />{label}
       </label>)}
@@ -93,7 +96,7 @@ export function LogCleanup() {
       <strong>{result.dry_run ? '预览结果，未修改数据' : '清理完成'}</strong>
       <span>匹配 {result.matched_rows.toLocaleString()} 条</span><span>实际影响 {result.affected_rows.toLocaleString()} 条</span>
       {Object.keys(result.non_null_counts || {}).length > 0 && <dl aria-label="字段非空统计">
-        {Object.entries(result.non_null_counts).map(([key, count]) => <div key={key}>
+        {Object.entries(result.non_null_counts).filter(([key]) => key in fields).map(([key, count]) => <div key={key}>
           <dt>{cleanupFields[key as keyof typeof cleanupFields] ?? key}</dt><dd>{count.toLocaleString()}</dd>
         </div>)}
       </dl>}

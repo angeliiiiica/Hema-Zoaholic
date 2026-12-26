@@ -3,6 +3,7 @@ import { useLayoutEffect, useRef, type ClipboardEvent, type Dispatch, type Keybo
 import { ClipboardPaste, LogIn, Play, Trash2, ChevronUp } from 'lucide-react';
 
 import { apiFetch } from '../../../lib/api';
+import { accountStatus, canAuthorize, useServerCapabilities } from '../../../lib/serverCapabilities';
 import { pathTabUnion, readRadii, relRect } from '../../../lib/booleanPlane';
 import { fmtErr, toastError } from '../../../components/Toast';
 import type { ApiKeyObj, BalanceResult, ProviderFormData } from '../types';
@@ -54,6 +55,7 @@ export function FullKeyRow({
   updateKey, handleKeyPaste, handleOAuthKeyFocus, handleOAuthKeyBlur, openImportModal,
   startOAuthLogin, toggleKeyDisabled, openKeyTestDialog, deleteKey, showDecorationsWhileFocused = false,
 }: FullKeyRowProps) {
+  const features = useServerCapabilities();
   const providerName = formData.provider;
   const status = runtimeKeyStatus[providerName];
   const rtEntry = keyObj.disabled ? undefined : status?.auto_disabled?.find(d => d.key === keyObj.key)
@@ -208,8 +210,8 @@ export function FullKeyRow({
         {isCooling && <span className="key-timer">{formatCountdown(Math.ceil(remainSec))}</span>}
         {isOAuthEngine && !keyObj.key && (
           <div className="key-oauth-actions">
-            <button type="button" onClick={() => openImportModal(idx)} title="粘贴 Refresh Token"><ClipboardPaste />导入</button>
-            <button type="button" onClick={() => void startOAuthLogin(idx)} title="浏览器登录"><LogIn />登录</button>
+            <button type="button" onClick={() => openImportModal(idx)} title="导入 OAuth 账号"><ClipboardPaste />导入</button>
+            {canAuthorize(features, formData.engine) && <button type="button" onClick={() => void startOAuthLogin(idx)} title="浏览器登录"><LogIn />登录</button>}
           </div>
         )}
         {isCooling || isPermanent ? (
@@ -226,7 +228,9 @@ export function FullKeyRow({
                 <span>{balanceLabel}</span><small>{compactLabel}</small>
               </span>
             ) : isOAuthEngine && oauthAccount && !rowQuotaHasValues ? (
-              <span>{oauthAccount.status === 'active' ? '已连接' : oauthAccount.status === 'error' ? '刷新失败' : '冷却中'}</span>
+              features.oauth_json_import
+                ? <span title={accountStatus(oauthAccount)}>{accountStatus(oauthAccount, false)}</span>
+                : <span>{oauthAccount.status === 'active' ? '已连接' : oauthAccount.status === 'error' ? '刷新失败' : '冷却中'}</span>
             ) : null}
           </div>
         )}

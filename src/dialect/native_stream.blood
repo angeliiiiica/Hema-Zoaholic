@@ -1,0 +1,158 @@
+namespace zoaholic.dialect
+
+// A route may force non-streaming upstream calls while a client requests
+// SSE. Keep provider-specific blocks, annotations and usage when synthesizing
+// an event stream within one dialect.
+priv fn native_chat_stream(mut s: Stream, root: Node) -> bool {
+    let choices = root.get("choices")
+    if choices.count() == 0 { return false }
+    let content: Vec<std.json.Value> = []
+    let finish: Vec<std.json.Value> = []
+    for i in 0..choices.count() {
+        let item = choices.at(i)
+        let message = item.either("message", "delta")
+        let delta = message.json()
+        let calls = message.get("tool_calls")
+        if calls.count() > 0 {
+            let indexed: Vec<std.json.Value> = []
+            for j in 0..calls.count() {
+                let call = calls.at(j)
+                indexed.push(patch(call, [], [("index", index_num(choice_index(call, j)))]))
+            }
+            delta = patch(message, [], [("tool_calls", list(move indexed))])
+        }
+        let index = choice_index(item, i)
+        content.push(patch(item, ["message"], [
+            ("index", index_num(index)), ("delta", delta), ("finish_reason", .Null),
+        ]))
+        let reason = fallback(item.text("finish_reason"), if calls.count() > 0 { "tool_calls" } else { "stop" })
+        finish.push(obj([("index", index_num(index)), ("delta", obj([])), ("finish_reason", .Str(reason))]))
+    }
+    let metadata = patch(root, ["choices", "usage"], [
+        ("id", .Str(fallback(s.id, "chatcmpl-gateway"))), ("created", num(s.created)),
+        ("model", string(s.model)), ("object", .Str("chat.completion.chunk")),
+    ])
+    s.wire.push(sse("", patch(node(metadata), [], [("choices", list(move content))])))
+    s.wire.push(sse("", patch(node(metadata), [], [("choices", list(move finish))])))
+    if root.get("usage").object() {
+        s.wire.push(sse("", patch(node(metadata), [], [("choices", list([])), ("usage", root.get("usage").json())])))
+    }
+    s.wire.push("data: [DONE]\n\n")
+    true
+}
+
+priv fn native_claude_stream(mut s: Stream, root: Node) -> bool {
+    let content = root.get("content")
+    if !content.array() { return false }
+    let counts = root.get("usage")
+    let initial = patch(root, [], [
+        ("id", .Str(fallback(s.id, "msg_gateway"))), ("model", string(s.model)), ("content", list([])),
+        ("stop_reason", .Null), ("stop_sequence", .Null), ("usage", patch(counts, [], [("output_tokens", num(0))])),
+    ])
+    claude_event(mut s, "message_start", "message", initial)
+    for i in 0..content.count() {
+        let block = content.at(i)
+        let kind = block.text("type")
+        s.block_number = i
+        if kind == "text" || kind == "thinking" {
+            let start = patch(block, ["signature"], [(kind.clone(), .Str(""))])
+            claude_event(mut s, "content_block_start", "content_block", start)
+            let delta = obj([("type", .Str("${kind}_delta")), (kind.clone(), block.get(kind).json())])
+            claude_event(mut s, "content_block_delta", "delta", delta)
+            if block.get("signature").string() {
+                let sig = obj([("type", .Str("signature_delta")), ("signature", block.get("signature").json())])
+                claude_event(mut s, "content_block_delta", "delta", sig)
+            }
+        } else if (kind == "tool_use" || kind == "server_tool_use" || kind == "mcp_tool_use") && block.get("input").object() {
+            claude_event(mut s, "content_block_start", "content_block", patch(block, [], [("input", obj([]))]))
+            claude_arguments(mut s, block.get("input").as_text())
+        } else { claude_event(mut s, "content_block_start", "content_block", block.json()) }
+        claude_event(mut s, "content_block_stop", "", .Null)
+    }
+    let delta = obj([("stop_reason", root.get("stop_reason").json()), ("stop_sequence", root.get("stop_sequence").json())])
+    s.wire.push(sse("message_delta", obj([
+        ("type", .Str("message_delta")), ("delta", delta), ("usage", counts.json()),
+    ])))
+    claude_event(mut s, "message_stop", "", .Null)
+    true
+}
+
+priv fn native_response_parts(mut s: Stream, parts: Node, summary: bool) {
+    let prefix = if summary { "response.reasoning_summary_part" } else { "response.content_part" }
+    for i in 0..parts.count() {
+        s.part_number = i
+        let part = parts.at(i)
+        let t = part.text("type")
+        let field = if t == "refusal" { "refusal" } else { "text" }
+        let text = part.get(field)
+        let start = if text.string() { patch(part, [], [(field.clone(), .Str(""))]) } else { part.json() }
+        responses_event(mut s, "${prefix}.added", "part", start)
+        if text.string() {
+            let event = if summary { "response.reasoning_summary_text" }
+                else if t == "refusal" { "response.refusal" } else { "response.output_text" }
+            responses_event(mut s, "${event}.delta", "delta", text.json())
+            responses_event(mut s, "${event}.done", field, text.json())
+        }
+        responses_event(mut s, "${prefix}.done", "part", part.json())
+    }
+}
+
+priv fn native_responses_stream(mut s: Stream, root: Node) -> bool {
+    let items = root.get("output")
+    if !items.array() { return false }
+    let metadata = patch(root, ["output", "usage", "incomplete_details"], [
+        ("model", string(s.model)), ("id", .Str(fallback(s.id, "resp_gateway"))), ("created_at", num(s.created)),
+        ("status", .Str("in_progress")),
+    ])
+    let initial = patch(node(metadata), [], [("output", list([])), ("usage", .Null), ("incomplete_details", .Null)])
+    responses_event(mut s, "response.created", "response", initial.clone())
+    responses_event(mut s, "response.in_progress", "response", initial)
+    let finished: Vec<std.json.Value> = []
+    for i in 0..items.count() {
+        let item = items.at(i)
+        let kind = item.text("type")
+        s.block_number = i
+        s.part_number = 0
+        s.active_kind = if kind == "reasoning" { "thinking" }
+            else if kind == "function_call" || kind == "custom_tool_call" { "call" } else { "text" }
+        s.item_id = fallback(item.text("id"), output_id(s.id, i, s.active_kind))
+        let fields: Vec<(str, std.json.Value)> = [("id", string(s.item_id)), ("status", .Str("in_progress"))]
+        let input = if kind == "custom_tool_call" { "input" } else { "arguments" }
+        if kind == "message" { fields.push(("content", list([]))) }
+        if kind == "reasoning" { fields.push(("summary", list([]))) }
+        if s.active_kind == "call" { fields.push((input.clone(), .Str(""))) }
+        let start = patch(item, [], move fields)
+        responses_event(mut s, "response.output_item.added", "item", start)
+        if kind == "message" { native_response_parts(mut s, item.get("content"), false) }
+        else if kind == "reasoning" { native_response_parts(mut s, item.get("summary"), true) }
+        else if s.active_kind == "call" {
+            let prefix = if kind == "custom_tool_call" { "response.custom_tool_call_input" } else { "response.function_call_arguments" }
+            responses_event(mut s, "${prefix}.delta", "delta", item.get(input).json())
+            responses_event(mut s, "${prefix}.done", input, item.get(input).json())
+        }
+        let complete = patch(item, [], [("id", string(s.item_id))])
+        responses_event(mut s, "response.output_item.done", "item", complete.clone())
+        finished.push(complete)
+    }
+    let status = if root.text("status") == "incomplete" { "incomplete" } else { "completed" }
+    let reply = patch(node(metadata), [], [
+        ("output", list(move finished)), ("usage", root.get("usage").json()),
+        ("incomplete_details", root.get("incomplete_details").json()), ("status", string(status)),
+    ])
+    responses_event(mut s, "response.$status", "response", reply)
+    true
+}
+
+priv fn native_stream(root: Node, ctx: Context) -> Option<str> {
+    if !root.object() || envelope_status(root, "", 0) != 0 { return .None }
+    let s = stream_with(ctx)
+    stream_meta(mut s, root)
+    resolve_meta(mut s)
+    if ctx.source == "chat" && native_chat_stream(mut s, root) { return .Some(s.wire) }
+    if ctx.source == "claude" && native_claude_stream(mut s, root) { return .Some(s.wire) }
+    if ctx.source == "gemini" && (root.get("candidates").array() || root.get("promptFeedback").object()) {
+        return .Some(sse("", alias_reply(root, ctx.source, ctx.model, true)))
+    }
+    if ctx.source == "responses" && native_responses_stream(mut s, root) { return .Some(s.wire) }
+    .None
+}

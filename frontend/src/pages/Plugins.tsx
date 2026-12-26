@@ -10,6 +10,7 @@ import {
 import { ProviderLogo } from '../components/ProviderLogos';
 import { fmtErr, toastError, toastSuccess } from '../components/Toast';
 import { apiFetch } from '../lib/api';
+import { useServerCapabilities } from '../lib/serverCapabilities';
 import { PlaneUnion } from './channels/components/PlaneUnion';
 import {
   actionFailure, emptyFilters, facets, orders, pluginEntry, pluginList, stages, statuses,
@@ -124,6 +125,7 @@ function PluginRow({ p, open, toggle, busy, perform, uninstall }: {
   perform: (op: Operation) => void; uninstall: () => void;
 }) {
   const entryPoint = p.source === 'entry_point';
+  const builtIn = p.source === 'native';
   const version = p.version && p.version !== 'unknown' ? `v${p.version.replace(/^v/, '')}` : '';
   const label = p.error ? '加载失败' : p.labels.join(' · ');
   const summary = [version, label].filter(Boolean).join(' · ');
@@ -145,13 +147,13 @@ function PluginRow({ p, open, toggle, busy, perform, uninstall }: {
     {busy ? <Loader2 role="status" aria-label="操作中" className="animate-spin" />
       : p.error ? <button className="pl-retry" disabled={entryPoint} onClick={() => perform('reload')}><RotateCcw />重试</button>
       : <button className="plane-switch" role="switch" aria-checked={p.enabled} aria-label={`全局启用 ${p.name}`}
-          disabled={entryPoint && !p.enabled} title={p.enabled ? '禁用并保留文件' : '启用插件'}
+          disabled={entryPoint && !p.enabled} title={p.enabled ? '禁用插件' : '启用插件'}
           onClick={() => perform(p.enabled ? 'disable' : 'enable')}><span /></button>}
     <More label={`${p.name} 的更多操作`} disabled={busy}>
-      {!entryPoint && <Menu.Item onSelect={() => perform('reload')}><RotateCcw />{p.error ? '重试加载' : p.enabled ? '重新加载' : '加载并启用'}</Menu.Item>}
+      {!entryPoint && !builtIn && <Menu.Item onSelect={() => perform('reload')}><RotateCcw />{p.error ? '重试加载' : p.enabled ? '重新加载' : '加载并启用'}</Menu.Item>}
       <Menu.Item onSelect={() => copy(p.name)}><Copy />复制名称</Menu.Item>
       {p.path && <Menu.Item onSelect={() => copy(p.path!)}><Folder />复制路径</Menu.Item>}
-      {!entryPoint && <><Menu.Separator /><Menu.Item className="pl-bad" onSelect={uninstall}><Trash2 />卸载插件</Menu.Item></>}
+      {!entryPoint && !builtIn && <><Menu.Separator /><Menu.Item className="pl-bad" onSelect={uninstall}><Trash2 />卸载插件</Menu.Item></>}
     </More>
   </>;
   return <PlaneUnion className={`pl-row${open ? ' pl-expanded' : ''}${p.error ? ' pl-failed' : !p.enabled ? ' pl-off' : ''}`} header={header}>
@@ -257,6 +259,7 @@ function PluginDialog({ panel, plugins, close, refresh }: {
 }
 
 export default function Plugins() {
+  const dynamic = useServerCapabilities().dynamic_plugins !== false;
   const [entries, setEntries] = useState<Plugin[] | null>(null);
   const [loadError, setLoadError] = useState('');
   const [refreshing, setRefreshing] = useState(false);
@@ -325,7 +328,7 @@ export default function Plugins() {
       const data = await request(op === 'scan' ? '/v1/plugins/load-all' : `${endpoint(name)}/${op}`, { method: 'POST' });
       const failure = actionFailure(data);
       if (failure) toastError(failure);
-      else toastSuccess(({ scan: '已重新扫描并加载插件', enable: `已启用 ${name}`, disable: `已禁用 ${name}，文件已保留`, reload: `已重载 ${name}` })[op]);
+      else toastSuccess(({ scan: '已重新扫描并加载插件', enable: `已启用 ${name}`, disable: `已禁用 ${name}`, reload: `已重载 ${name}` })[op]);
     } catch (e) { toastError(e); }
     finally {
       // 即使重载返回错误，原插件也可能已卸载，仍需重新读取实际状态。
@@ -360,6 +363,7 @@ export default function Plugins() {
     <header className="pl-header">
       <div><h1 className="hidden md:block">插件管理</h1>
         <div className="pl-summary">{entries ? <span>已启用 <b>{enabled}</b> / {plugins.length}</span> : <span>插件列表</span>}
+          {!dynamic && <span>内置插件可直接启停</span>}
           {!!errors && <button className="pl-bad" onClick={() => clear('异常')}><AlertCircle />{errors} 个异常</button>}
         </div>
       </div>
@@ -367,9 +371,9 @@ export default function Plugins() {
         <button className="pl-icon" aria-label="刷新列表" title="刷新列表" disabled={refreshing || scanning} onClick={() => { setRefreshing(true); void refresh(); }}>
           <RefreshCw className={refreshing || scanning ? 'animate-spin' : ''} />
         </button>
-        <button className="pl-primary" aria-label="上传插件" disabled={!!busy.length} onClick={() => setPanel({ type: 'upload' })}><Upload /><span>上传<span>插件</span></span></button>
+        {dynamic && <button className="pl-primary" aria-label="上传插件" disabled={!!busy.length} onClick={() => setPanel({ type: 'upload' })}><Upload /><span>上传<span>插件</span></span></button>}
         <More label="更多操作">
-          <Menu.Item disabled={!!busy.length} onSelect={() => perform('', 'scan')}><ScanLine />重新扫描并加载</Menu.Item>
+          {dynamic && <Menu.Item disabled={!!busy.length} onSelect={() => perform('', 'scan')}><ScanLine />重新扫描并加载</Menu.Item>}
           <Menu.Item onSelect={() => setPanel({ type: 'info' })}><Info />插件系统信息</Menu.Item>
         </More>
       </div>

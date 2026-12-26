@@ -22,6 +22,7 @@ export interface LogEntry {
   cache_creation_tokens?: number | null;
   prompt_price?: number | null;
   completion_price?: number | null;
+  cost?: number | null;
   retry_count?: number | null;
   retry_path?: string | null;
   retry_rule_hints?: Record<number, { reason: string; duration: number }> | null;
@@ -109,7 +110,8 @@ export function metrics(log: LogEntry) {
   const cached = log.cached_tokens ?? 0;
   const seconds = (log.process_time ?? 0) - Math.max(0, log.first_response_time ?? 0);
   const rate = output > 0 && seconds > 0 ? output / seconds : 0;
-  const cost = (input * (log.prompt_price ?? 0) + output * (log.completion_price ?? 0)) / 1_000_000;
+  const cost = typeof log.cost === 'number' && Number.isFinite(log.cost) ? log.cost
+    : (input * (log.prompt_price ?? 0) + output * (log.completion_price ?? 0)) / 1_000_000;
   return {
     // 接口统计失败尝试。最终也失败时，其中一次是首次请求。
     retries: Math.max(0, (log.retry_count ?? 0) - (log.success ? 0 : 1)),

@@ -1,0 +1,279 @@
+namespace zoaholic.admin
+
+priv struct LogFilter {
+    provider: str
+    model: str
+    key: str
+    success: Option<bool>
+    start: i64
+    end: i64
+    codes: Vec<i64>
+    flagged: bool
+}
+
+priv fn log_filter(query: str, now: i64) -> Option<LogFilter> {
+    let start_value = param(query, "start_time")
+    let end_value = param(query, "end_time")
+    let start = if start_value.is_empty() { 0i64 } else { parse_time(start_value) ?? return .None }
+    let end = if end_value.is_empty() { LAST_SECOND } else { parse_time(end_value) ?? return .None }
+    if start > end { return .None }
+    if present(zoaholic.json.get(query, "older_than_hours")) {
+        let hours = param_int(query, "older_than_hours", 0)
+        if hours < 1 || hours > 87_600 || !start_value.is_empty() || !end_value.is_empty() { return .None }
+        end = now - hours * 3600 - 1
+    }
+    let success: Option<bool> = match std.text.ascii_lower_str(param(query, "success")) {
+        "true" | "1" => .Some(true),
+        "false" | "0" => .Some(false),
+        "" => .None,
+        _ => return .None,
+    }
+    let codes: Vec<i64> = []
+    let raw_codes = zoaholic.json.get(query, "status_codes")
+    if present(raw_codes) && !raw_codes.starts_with("[") { return .None }
+    for raw in zoaholic.json.items(raw_codes) {
+        let code = std.num.parse_i64(raw) ?? return .None
+        if code < 100 || code > 599 { return .None }
+        codes.push(code)
+    }
+    .Some(LogFilter {
+        provider: std.text.lower(param(query, "provider").trim()),
+        model: std.text.lower(param(query, "model").trim()),
+        key: std.text.lower(param(query, "api_key").trim()),
+        success, start, end, codes, flagged: zoaholic.json.flag(query, "flagged_only", false)
+    })
+}
+
+priv fn log_matches(row: Sample, filter: LogFilter, meta: Map<str, KeyMeta>) -> bool {
+    if row.time < filter.start || row.time > filter.end || (filter.flagged && !row.flagged) { return false }
+    if filter.success is .Some(success) && row.success != success { return false }
+    if !filter.codes.is_empty() && !filter.codes.contains(row.status) { return false }
+    if !filter.model.is_empty() && !std.text.lower(row.model).contains(filter.model) { return false }
+    if !filter.provider.is_empty() && !std.text.lower(row.provider).contains(filter.provider) &&
+       !std.text.lower(row.provider_id).contains(filter.provider) {
+        let match_hop = for hop in row.hops {
+            if std.text.lower(hop.provider).contains(filter.provider) { break true }
+        } else { false }
+        if !match_hop { return false }
+    }
+    if filter.key.is_empty() { return true }
+    if std.text.lower(row.name).contains(filter.key) || std.text.lower(row.group).contains(filter.key) ||
+       std.text.lower(row.key).contains(filter.key) { return true }
+    if meta.get_view(row.key) is .Some(key) {
+        return std.text.lower(key.prefix).contains(filter.key) || std.text.lower(key.name).contains(filter.key) ||
+               std.text.lower(key.group).contains(filter.key)
+    }
+    false
+}
+
+/// Output is allowlisted so adding a private field to the storage format
+/// cannot accidentally expose it through a list, detail or retry view.
+priv fn log_item(row: Sample, meta: Map<str, KeyMeta>, config: str = "") -> str {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_i64("id", row.id)
+    out.field_str("timestamp", iso_time(row.time))
+    out.field_str("endpoint", row.endpoint)
+    out.field_str("provider", row.provider)
+    out.field_str("provider_id", fallback(row.provider_id, row.provider))
+    out.field_str("model", row.model)
+    if !row.upstream_model.is_empty() { out.field_str("upstream_model", row.upstream_model) }
+    out.field_bool("is_stream", row.stream)
+    if !row.ip.is_empty() { out.field_str("client_ip", row.ip) }
+    if row.upstream_index >= 0 { out.field_i64("provider_key_index", row.upstream_index) }
+    if meta.get_view(row.key) is .Some(key) {
+        out.field_str("api_key_prefix", key.prefix)
+        out.field_str("api_key_name", fallback(row.name, key.name))
+        out.field_str("api_key_group", fallback(row.group, key.group))
+    }
+    out.field_bool("success", row.success)
+    out.field_bool("is_flagged", row.flagged)
+    out.field_i64("status_code", row.status)
+    out.field_i64("prompt_tokens", row.prompt)
+    out.field_i64("completion_tokens", row.completion)
+    out.field_i64("total_tokens", row.total)
+    out.field_i64("reasoning_tokens", row.reasoning)
+    out.field_f64("cost", row.cost)
+    out.field_i64("cached_tokens", row.cached)
+    out.field_i64("cache_creation_tokens", row.created)
+    out.field_f64("prompt_price", row.input_price)
+    out.field_f64("completion_price", row.output_price)
+    out.field_f64("process_time", row.elapsed)
+    if row.first > 0.0 { out.field_f64("first_response_time", row.first) }
+    // The React console appends a successful final attempt and computes
+    // retries from the failure count, including the terminal failure.
+    let failures: Vec<str> = []
+    for hop in row.hops {
+        if hop.success { continue }
+        let entry = std.json.Writer.new()
+        entry.begin_object()
+        entry.field_str("provider", hop.provider)
+        if hop.upstream_index >= 0 { entry.field_i64("provider_key_index", hop.upstream_index) }
+        else if !hop.legacy { entry.field_null("provider_key_index") }
+        if hop.latency >= 0 { entry.field_i64("latency_ms", hop.latency) }
+        entry.field_i64("status_code", hop.status)
+        entry.field_bool("success", false)
+        entry.end_object()
+        failures.push(entry.finish())
+    }
+    out.field_i64("retry_count", std.num.max(row.retries, failures.len().to_i64()))
+    if !failures.is_empty() { out.field_str("retry_path", zoaholic.json.array(failures)) }
+    out.end_object()
+    let item = out.finish()
+    if config.is_empty() || failures.is_empty() { return item }
+    // Detail only. Infer from the current rules and recorded status. Missing
+    // key indices in old journals differ from an explicitly unselected key.
+    let hints: Vec<zoaholic.json.Field> = []
+    let index: u64 = 0
+    for hop in row.hops {
+        if hop.success { continue }
+        if (hop.legacy || hop.upstream_index >= 0) && hop.status >= 400 && hop.status <= 599 {
+            let hint = zoaholic.routing.retry_hint(config, hop.provider, hop.status.to_i32())
+            if !hint.is_empty() { hints.push(zoaholic.json.Field { key: "$index", value: hint }) }
+        }
+        index += 1
+    }
+    zoaholic.json.set(item, "retry_rule_hints", zoaholic.json.object(hints))
+}
+
+priv fn list_logs(path: str, query: str, now: i64, data: History, config: str = "") -> Reply {
+    if path != "/v1/logs" {
+        let tail = std.text.strip_prefix(path, "/v1/logs/") ?? ""
+        let id = std.num.parse_i64(tail) ?? 0
+        for row in data.rows {
+            if row.id == id { return ok(log_item(row, data.meta, config)) }
+        }
+        return problem(404, "Log not found")
+    }
+    let page = param_int(query, "page", 1)
+    let size = param_int(query, "page_size", 20)
+    if page < 1 || page > 1_000_000_000 || size < 1 || size > 200 { return problem(422, "Invalid pagination") }
+    let filter = log_filter(query, now) ?? return problem(400, "Invalid log filters")
+    let items: Vec<str> = []
+    let total: i64 = 0
+    let start = (page - 1) * size
+    for row in data.rows {
+        if !log_matches(row, filter, data.meta) { continue }
+        if total >= start && total < start + size { items.push(log_item(row, data.meta)) }
+        total += 1
+    }
+    let pages = (total + size - 1) / size
+    ok("{\"items\":${zoaholic.json.array(items)},\"page\":$page,\"page_size\":$size,\"total\":$total,\"total_pages\":$pages}")
+}
+
+priv fn cleanup_fields(body: str, deleting: bool) -> Option<Vec<str>> {
+    let allowed: Vec<str> = ["request_headers", "request_body", "upstream_request_headers",
+                             "upstream_request_body", "upstream_response_headers", "upstream_response_body",
+                             "response_body", "retry_path"]
+    let raw = zoaholic.json.get(body, "fields")
+    if raw.is_empty() { return .Some(move allowed) }
+    if !raw.starts_with("[") { return .None }
+    allowed.push("text")
+    let fields: Vec<str> = []
+    for item in zoaholic.json.items(raw) {
+        let field = zoaholic.json.unquote(item)
+        if !allowed.contains(field) { return .None }
+        if !fields.contains(field) { fields.push(move field) }
+    }
+    if !deleting && fields.is_empty() { return .None }
+    .Some(move fields)
+}
+
+priv fn cleanup_logs(body: str, logs: str, now: i64, data: History) -> Reply {
+    if !object_valid(body) { return problem(400, "Expected a JSON object") }
+    let permitted: Vec<str> = ["dry_run", "action", "fields", "older_than_hours", "start_time", "end_time",
+                               "provider", "api_key", "model", "success", "status_codes", "flagged_only"]
+    for pair in zoaholic.json.fields(body) {
+        if !permitted.contains(pair.key) { return problem(400, "Unknown cleanup filter") }
+        if pair.value == "null" || (pair.key == "status_codes" && zoaholic.json.items(pair.value).is_empty()) {
+            return problem(400, "Empty cleanup filter")
+        }
+    }
+    for key in ["dry_run", "flagged_only", "success"] {
+        let raw = zoaholic.json.get(body, key)
+        if present(raw) && raw != "true" && raw != "false" { return problem(400, "Invalid boolean filter") }
+    }
+    for key in ["action", "start_time", "end_time", "provider", "model", "api_key"] {
+        let value = zoaholic.json.get(body, key)
+        if !value.is_empty() && (!value.starts_with("\"") || zoaholic.json.unquote(value).trim().is_empty()) {
+            return problem(400, "Invalid cleanup filter")
+        }
+    }
+    let action = fallback(zoaholic.json.text(body, "action"), "clear_fields")
+    let deleting = action == "delete_rows"
+    if !deleting && action != "clear_fields" { return problem(400, "Invalid cleanup action") }
+    let dry = zoaholic.json.flag(body, "dry_run", true)
+    let filter = log_filter(body, now) ?? return problem(400, "Invalid cleanup filters")
+    let fields = cleanup_fields(body, deleting) ?? return problem(400, "Invalid cleanup fields")
+    let counts = Vec.filled<i64>(fields.len(), 0)
+    let matched: i64 = 0
+    let affected: i64 = 0
+    let stored = zoaholic.json.items(logs)
+    if !data.valid || stored.len() != data.rows.len() { return problem(503, "History could not be inspected safely") }
+    let updated: Vec<str> = []
+    for i in 0..data.rows.len() {
+        if !log_matches(data.rows[i], filter, data.meta) {
+            if !dry { updated.push(stored[i].clone()) }
+            continue
+        }
+        matched += 1
+        let dirty = false
+        let row = stored[i].clone()
+        for j in 0..fields.len() {
+            let field = fields[j]
+            if present(zoaholic.json.get(row, field)) {
+                counts[j] += 1
+                dirty = true
+                if !deleting && !dry { row = zoaholic.json.remove(row, field) }
+            }
+        }
+        if dry { continue }
+        if deleting || dirty { affected += 1 }
+        if !deleting { updated.push(move row) }
+    }
+    let summary = "{}"
+    for i in 0..fields.len() { summary = zoaholic.json.set(summary, fields[i], "${counts[i]}") }
+    let filters = body.clone()
+    for name in ["action", "fields", "dry_run", "api_key"] { filters = zoaholic.json.remove(filters, name) }
+    let message = if dry { "Preview only" } else { "Cleanup applied" }
+    let result = ok("{\"dry_run\":$dry,\"action\":\"$action\",\"matched_rows\":$matched,\"affected_rows\":$affected,\"selected_fields\":${std.json.encode(fields)},\"non_null_counts\":$summary,\"filters\":$filters,\"message\":\"$message\"}")
+    if affected > 0 { result.logs = zoaholic.json.array(updated) }
+    result
+}
+
+/// The native request journal supplies structured gateway logs without
+/// capturing stdout, filesystem paths or backend process environment.
+priv fn backend_logs(query: str, data: History) -> Reply {
+    let limit = param_int(query, "limit", 200)
+    let since = param_int(query, "since_id", 0)
+    if limit < 1 || limit > 2000 || since < 0 { return problem(422, "Invalid log limit") }
+    let stream_filter = std.text.lower(param(query, "stream"))
+    let level_filter = std.text.ascii_upper_str(param(query, "level"))
+    let errors = param(query, "level_group") == "errors"
+    let logger = std.text.lower(param(query, "logger_name"))
+    let search = std.text.lower(param(query, "search"))
+    let rows: Vec<str> = []
+    let count: i64 = 0
+    let max_id: i64 = 0
+    for row in data.rows {
+        if row.id > max_id { max_id = row.id }
+        if row.id <= since || (!logger.is_empty() && logger != "gateway") { continue }
+        let stream = if row.success { "stdout" } else { "stderr" }
+        let level = if row.success { "INFO" } else if row.status >= 500 { "ERROR" } else { "WARNING" }
+        if !stream_filter.is_empty() && stream_filter != stream { continue }
+        if !level_filter.is_empty() && level_filter != level { continue }
+        if errors && level != "ERROR" { continue }
+        let message = "${row.endpoint} ${row.model} · ${row.provider} · HTTP ${row.status} · ${row.total} tokens"
+        if !search.is_empty() && !std.text.lower(message).contains(search) { continue }
+        count += 1
+        if count > limit && since == 0 { continue }
+        rows.push("{\"id\":${row.id},\"captured_at\":\"${iso_time(row.time)}\",\"stream\":\"$stream\",\"level\":\"$level\",\"logger_name\":\"gateway\",\"source\":\"logger\",\"message\":${zoaholic.json.quote(message)}}")
+    }
+    let items: Vec<str> = []
+    let remaining = rows.len()
+    while remaining > 0 && items.len() < limit.to_u64() {
+        remaining -= 1
+        items.push(rows[remaining].clone())
+    }
+    ok("{\"items\":${zoaholic.json.array(items)},\"total\":$count,\"max_id\":$max_id,\"buffer_size\":${data.rows.len()}}")
+}

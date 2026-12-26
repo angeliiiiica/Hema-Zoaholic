@@ -1,0 +1,89 @@
+namespace zoaholic.dialect
+
+priv fn claude_event(mut s: Stream, kind: str, key: str, move payload: std.json.Value) {
+    let fields: Vec<(str, std.json.Value)> = [("type", string(kind))]
+    if kind.starts_with("content_block_") { fields.push(("index", index_num(s.block_number))) }
+    if !key.is_empty() { fields.push((key.clone(), payload)) }
+    if kind == "message_delta" { fields.push(("usage", render_usage(s.usage, "claude"))) }
+    s.wire.push(sse(kind, obj(move fields)))
+}
+
+priv fn start_claude(mut s: Stream) {
+    if s.opened { return }
+    s.opened = true
+    let counts = Usage { output: 0, ..s.usage }
+    let message = obj([
+        ("type", .Str("message")), ("id", .Str(fallback(s.id, "msg_gateway"))),
+        ("role", .Str("assistant")), ("model", string(s.model)), ("content", list([])),
+        ("stop_reason", .Null), ("stop_sequence", .Null), ("usage", render_usage(counts, "claude")),
+    ])
+    claude_event(mut s, "message_start", "message", message)
+}
+
+priv fn close_claude_block(mut s: Stream) {
+    if s.active_kind.is_empty() { return }
+    claude_event(mut s, "content_block_stop", "", .Null)
+    s.block_number += 1
+    s.active_kind = ""
+}
+
+priv fn start_claude_call(mut s: Stream, b: Block) {
+    start_claude(mut s)
+    close_claude_block(mut s)
+    s.active_kind = "call"
+    let initial = obj([
+        ("type", .Str("tool_use")), ("id", .Str(plain_id(b.id))), ("name", string(b.name)), ("input", obj([])),
+    ])
+    claude_event(mut s, "content_block_start", "content_block", initial)
+}
+
+priv fn claude_arguments(mut s: Stream, fragment: str) {
+    let delta = obj([("type", .Str("input_json_delta")), ("partial_json", string(fragment))])
+    claude_event(mut s, "content_block_delta", "delta", delta)
+}
+
+priv fn emit_claude_block(mut s: Stream, b: Block) {
+    start_claude(mut s)
+    if b.kind == "call" {
+        start_claude_call(mut s, b)
+        claude_arguments(mut s, fallback(b.text, "{}"))
+        close_claude_block(mut s)
+        return
+    }
+    let kind = if b.kind == "refusal" { "text" } else { b.kind.clone() }
+    if kind != s.active_kind {
+        close_claude_block(mut s)
+        s.active_kind = kind.clone()
+        let initial = if kind == "text" || kind == "thinking" {
+            obj([("type", string(kind)), (kind.clone(), .Str(""))])
+        } else { claude_block(b) }
+        claude_event(mut s, "content_block_start", "content_block", initial)
+    }
+    if kind == "text" || kind == "thinking" {
+        let delta = obj([("type", .Str("${kind}_delta")), (kind.clone(), string(b.text))])
+        claude_event(mut s, "content_block_delta", "delta", delta)
+    } else {
+        close_claude_block(mut s)
+    }
+}
+
+priv fn finish_claude(mut s: Stream) {
+    start_claude(mut s)
+    // Chat permits interleaved parallel argument deltas. Claude requires
+    // monotonically numbered, contiguous content blocks for those calls.
+    let calls = std.mem.take(mut s.rows[0].calls)
+    for i in 0..calls.len() {
+        if s.live_tool && i == 0 {
+            if !s.rows[0].argument_deltas.contains(calls[i].index) { claude_arguments(mut s, "{}") }
+            close_claude_block(mut s)
+            s.live_tool = false
+        } else { emit_claude_block(mut s, calls[i]) }
+    }
+    let tail = std.mem.take(mut s.trailing)
+    for b in tail { emit_claude_block(mut s, b) }
+    close_claude_block(mut s)
+    let reason = render_reason(s.rows[0].reason, "claude")
+    let delta = obj([("stop_reason", .Str(reason)), ("stop_sequence", .Null)])
+    claude_event(mut s, "message_delta", "delta", delta)
+    claude_event(mut s, "message_stop", "", .Null)
+}

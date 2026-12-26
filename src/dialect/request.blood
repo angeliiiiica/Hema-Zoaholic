@@ -1,0 +1,200 @@
+namespace zoaholic.dialect
+
+priv fn native_request(root: Node, target: str, model: str, streaming: bool) -> std.json.Value {
+    if target == "gemini" {
+        // Both selectors belong to the URI in generateContent.
+        return native_gemini(root)
+    }
+    let fields: Vec<(str, std.json.Value)> = [("model", string(model)), ("stream", .Bool(streaming))]
+    if target == "chat" && streaming {
+        fields.push(("stream_options", patch(root.get("stream_options"), [], [("include_usage", .Bool(true))])))
+    }
+    if target == "chat" && !streaming { return patch(root, ["stream_options"], move fields) }
+    patch(root, [], move fields)
+}
+
+priv fn stop_values(n: Node) -> std.json.Value {
+    if n.string() { list([n.json()]) } else { n.json() }
+}
+
+priv fn wants_json(root: Node, source: str) -> bool {
+    if source == "gemini" {
+        return root.either("generationConfig", "generation_config").either("responseMimeType", "response_mime_type").value() == "application/json"
+    }
+    let format = if source == "responses" { root.get("text").get("format") }
+        else { root.get("response_format") }
+    format.text("type") == "json_object" || format.text("type") == "json_schema"
+}
+
+priv fn output_format(mut fields: Vec<(str, std.json.Value)>, root: Node, source: str, target: str) -> bool {
+    let schema = if source == "gemini" {
+        root.either("generationConfig", "generation_config").either("responseSchema", "response_schema")
+    } else if source == "responses" { root.get("text").get("format").get("schema") }
+    else if source == "claude" { root.get("output_config").get("format").get("schema") }
+    else { root.get("response_format").get("json_schema").get("schema") }
+    if !wants_json(root, source) && !schema.object() { return true }
+    if target == "gemini" {
+        fields.push(("responseMimeType", .Str("application/json")))
+        if schema.object() {
+            let cleaned = gemini_schema(schema)
+            if cleaned.is_null() { return false }
+            fields.push(("responseSchema", cleaned))
+        }
+        return true
+    }
+    if target == "claude" {
+        if schema.object() {
+            let format = obj([("type", .Str("json_schema")), ("schema", schema.json())])
+            fields.push(("output_config", obj([("format", format)])))
+        }
+        return true
+    }
+    let options = if source == "responses" { root.get("text").get("format") }
+        else { root.get("response_format").get("json_schema") }
+    let format = obj([("type", .Str("json_object"))])
+    if schema.object() {
+        let spec: Vec<(str, std.json.Value)> = [
+            ("name", .Str(fallback(options.text("name"), "output"))), ("schema", schema.json()),
+        ]
+        copy_field(mut spec, "strict", options.get("strict"))
+        copy_field(mut spec, "description", options.get("description"))
+        if target == "chat" { format = obj([("type", .Str("json_schema")), ("json_schema", obj(move spec))]) }
+        else { spec.push(("type", .Str("json_schema"))); format = obj(move spec) }
+    }
+    if target == "chat" { fields.push(("response_format", format)) }
+    else { fields.push(("text", obj([("format", format)]))) }
+    true
+}
+
+priv fn gemini_options(mut fields: Vec<(str, std.json.Value)>, root: Node, source: str, google: Node) -> bool {
+    let gen: Vec<(str, std.json.Value)> = []
+    copy_field(mut gen, "temperature", root.get("temperature"))
+    copy_field(mut gen, "topP", root.get("top_p"))
+    copy_field(mut gen, "topK", root.get("top_k"))
+    copy_field(mut gen, "candidateCount", root.get("n"))
+    copy_field(mut gen, "seed", root.get("seed"))
+    copy_field(mut gen, "presencePenalty", root.get("presence_penalty"))
+    copy_field(mut gen, "frequencyPenalty", root.get("frequency_penalty"))
+    let max = root.either("max_completion_tokens", "max_tokens")
+    if source == "responses" { max = root.get("max_output_tokens") }
+    if max.exists() { gen.push(("maxOutputTokens", max.json())) }
+    let stop = root.either("stop", "stop_sequences")
+    if stop.exists() { gen.push(("stopSequences", stop_values(stop))) }
+    if !output_format(mut gen, root, source, "gemini") { return false }
+    let thoughts = google.either("thinkingConfig", "thinking_config")
+    let config: Vec<(str, std.json.Value)> = []
+    if thoughts.object() {
+        copy_field(mut config, "includeThoughts", thoughts.either("includeThoughts", "include_thoughts"))
+        copy_field(mut config, "thinkingBudget", thoughts.either("thinkingBudget", "thinking_budget"))
+        copy_field(mut config, "thinkingLevel", thoughts.either("thinkingLevel", "thinking_level"))
+    } else if root.get("thinking").object() {
+        let thinking = root.get("thinking")
+        if thinking.text("type") == "disabled" { config.push(("thinkingBudget", num(0))) }
+        else {
+            config.push(("includeThoughts", .Bool(true)))
+            copy_field(mut config, "thinkingBudget", thinking.get("budget_tokens"))
+        }
+    } else {
+        let effort = if source == "responses" { root.get("reasoning").text("effort") } else { root.text("reasoning_effort") }
+        if effort == "low" || effort == "medium" || effort == "high" || effort == "minimal" {
+            config.push(("thinkingLevel", .Str(effort.ascii_upper_str())))
+            config.push(("includeThoughts", .Bool(true)))
+        } else if effort == "none" { config.push(("thinkingBudget", num(0))) }
+    }
+    if !config.is_empty() { gen.push(("thinkingConfig", obj(move config))) }
+    copy_field(mut gen, "responseModalities", google.either("responseModalities", "response_modalities"))
+    copy_field(mut gen, "mediaResolution", google.either("mediaResolution", "media_resolution"))
+    if !gen.is_empty() { fields.push(("generationConfig", obj(move gen))) }
+    copy_field(mut fields, "safetySettings", google.either("safetySettings", "safety_settings"))
+    copy_field(mut fields, "cachedContent", google.either("cachedContent", "cached_content"))
+    true
+}
+
+priv fn generation_options(mut fields: Vec<(str, std.json.Value)>, root: Node, source: str, target: str, streaming: bool) -> bool {
+    let opts = if source == "gemini" { root.either("generationConfig", "generation_config") } else { root }
+    copy_field(mut fields, "temperature", opts.get("temperature"))
+    copy_field(mut fields, "top_p", opts.either("top_p", "topP"))
+    let max = opts.either("max_completion_tokens", "max_tokens")
+    if source == "responses" { max = opts.get("max_output_tokens") }
+    if source == "gemini" { max = opts.either("maxOutputTokens", "max_output_tokens") }
+    let stop = opts.either("stop", "stop_sequences")
+    if !stop.exists() { stop = opts.get("stopSequences") }
+    if !output_format(mut fields, root, source, target) { return false }
+    if target == "claude" {
+        fields.push(("max_tokens", if max.exists() { max.json() } else { num(32768) }))
+        if stop.exists() { fields.push(("stop_sequences", stop_values(stop))) }
+        copy_field(mut fields, "top_k", opts.either("top_k", "topK"))
+        copy_field(mut fields, "thinking", root.get("thinking"))
+        return true
+    }
+    let effort = root.get("reasoning_effort")
+    if source == "responses" { effort = root.get("reasoning").get("effort") }
+    if source == "gemini" { effort = opts.either("thinkingConfig", "thinking_config").either("thinkingLevel", "thinking_level") }
+    if target == "chat" {
+        if streaming { fields.push(("stream_options", obj([("include_usage", .Bool(true))]))) }
+        copy_field(mut fields, "max_tokens", max)
+        copy_field(mut fields, "stop", stop)
+        copy_field(mut fields, "n", opts.either("candidateCount", "candidate_count"))
+        copy_field(mut fields, "seed", opts.get("seed"))
+        copy_field(mut fields, "presence_penalty", opts.either("presencePenalty", "presence_penalty"))
+        copy_field(mut fields, "frequency_penalty", opts.either("frequencyPenalty", "frequency_penalty"))
+        if effort.string() { fields.push(("reasoning_effort", .Str(effort.value().ascii_lower_str()))) }
+    } else {
+        copy_field(mut fields, "max_output_tokens", max)
+        if effort.string() { fields.push(("reasoning", obj([("effort", .Str(effort.value().ascii_lower_str()))]))) }
+        // Chat does not imply Responses API storage.
+        fields.push(("store", if root.get("store").exists() { root.get("store").json() } else { .Bool(false) }))
+    }
+    true
+}
+
+priv fn references_context(root: Node) -> bool {
+    for key in ["previous_response_id", "conversation"] {
+        let value = root.get(key)
+        if value.exists() && (!value.string() || !value.value().trim().is_empty()) { return true }
+    }
+    false
+}
+
+/// A provider-side continuation cannot be reconstructed from the current
+/// input alone. The gateway can still try another native Responses route.
+pub fn needs_response_context(body: str) -> bool {
+    let parsed = parse_json(body)
+    references_context(node(parsed))
+}
+
+/// Convert a request to the upstream wire dialect. A native request retains
+/// extension fields. A cross-dialect request is built from supported options
+/// only, never by blindly merging the client's JSON into the upstream body.
+pub fn request_with(body: str, ctx: Context, stream: bool) -> Option<str> {
+    let source = ctx.source
+    let target = ctx.target
+    let model = ctx.model
+    if !supported(source) || !supported(target) { return .None }
+    let parsed = parse_json(body)
+    if !parsed.is_object() { return .None }
+    let root = node(parsed)
+    if source == target {
+        let native = native_request(root, target, model, stream)
+        return if native.is_null() { .None } else { .Some(native.encode()) }
+    }
+    if source == "responses" && references_context(root) { return .None }
+    let turns = read_turns(root, source, target)
+    if turns.is_empty() { return .None }
+    let .Some(tools) = read_tools(root, source, target) else { return .None }
+    let fields: Vec<(str, std.json.Value)> = []
+    let google = root.get("extra_body").get("google")
+    if target == "gemini" {
+        if !gemini_options(mut fields, root, source, google) { return .None }
+    } else {
+        fields.push(("model", string(model)))
+        fields.push(("stream", .Bool(stream)))
+        if !generation_options(mut fields, root, source, target, stream) { return .None }
+    }
+    if target == "chat" { fields.push(("messages", chat_history(turns))) }
+    else if target == "responses" { fields.push(("input", responses_history(turns))) }
+    else { native_history(mut fields, turns, target) }
+    let thinking = root.get("thinking")
+    add_tools(mut fields, move tools, target, thinking.object() && thinking.text("type") != "disabled", google)
+    .Some(obj(move fields).encode())
+}

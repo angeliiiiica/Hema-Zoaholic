@@ -1,0 +1,221 @@
+namespace zoaholic.dialect
+
+priv struct Choice {
+    index: u64 = 0
+    blocks: Vec<Block> = []
+    reason: str = ""
+}
+
+priv struct Reply {
+    id: str = ""
+    created: i64 = 0
+    choices: Vec<Choice> = []
+    usage: Usage = Usage {}
+}
+
+priv fn response_id(root: Node) -> str {
+    root.either("id", "responseId").value()
+}
+
+priv fn creation_time(root: Node) -> i64 {
+    std.num.max(0i64, root.either("created", "created_at").integer())
+}
+
+priv fn choice_index(n: Node, default_index: u64) -> u64 {
+    if !n.get("index").exists() { return default_index }
+    std.num.max(0i64, n.get("index").integer()).to_u64()
+}
+
+priv fn stop_reason(raw: str, has_calls: bool) -> str {
+    let reason = raw.ascii_lower_str()
+    if reason == "length" || reason == "max_tokens" || reason == "max_output_tokens" { return "length" }
+    if reason == "content_filter" || reason == "safety" || reason == "recitation" || reason == "refusal"
+        || reason == "prohibited_content" || reason == "blocklist" || reason == "spii" { return "content_filter" }
+    if has_calls || reason == "tool_use" || reason == "function_call" || reason == "tool_calls" { return "tool_calls" }
+    "stop"
+}
+
+priv fn render_reason(reason: str, target: str) -> str {
+    if target == "claude" {
+        if reason == "length" { return "max_tokens" }
+        if reason == "tool_calls" { return "tool_use" }
+        if reason == "content_filter" { return "refusal" }
+        return "end_turn"
+    }
+    if target == "gemini" {
+        if reason == "length" { return "MAX_TOKENS" }
+        if reason == "content_filter" { return "SAFETY" }
+        return "STOP"
+    }
+    if target == "responses" {
+        if reason == "length" || reason == "content_filter" { return "incomplete" }
+        return "completed"
+    }
+    fallback(reason, "stop")
+}
+
+priv fn index_calls(mut blocks: Vec<Block>) {
+    let next: u64 = 0
+    for b in mut blocks {
+        if b.kind != "call" { continue }
+        if b.id.is_empty() { b.id = "call_$next" }
+        b.index = next
+        next += 1
+    }
+}
+
+priv fn read_response_output(root: Node) -> Vec<Block> {
+    let parts: Vec<Block> = []
+    let output = root.get("output")
+    for i in 0..output.count() {
+        let turn = read_turn(output.at(i), "responses")
+        parts.append_move(move turn.blocks)
+    }
+    if parts.is_empty() && root.get("output_text").string() {
+        parts.push(Block { kind: "text", text: root.text("output_text") })
+    }
+    index_calls(mut parts)
+    parts
+}
+
+priv fn read_reply(root: Node, source: str) -> Option<Reply> {
+    if !root.object() || envelope_status(root, "", 0) != 0 { return .None }
+    let native = if source == "responses" && root.get("response").object() { root.get("response") } else { root }
+    let reply = Reply {
+        id: response_id(native), created: creation_time(native),
+        usage: extract_usage(root, source, Usage {}),
+    }
+    if source == "responses" {
+        if !native.get("output").array() && !native.get("output_text").string() { return .None }
+        let blocks = read_response_output(native)
+        let reason = stop_reason(native.get("incomplete_details").text("reason"), has_kind(blocks, "call"))
+        reply.choices.push(Choice { blocks, reason })
+    } else if source == "claude" {
+        if !native.get("content").exists() { return .None }
+        let blocks = read_message(native, source)
+        index_calls(mut blocks)
+        let reason = stop_reason(native.text("stop_reason"), has_kind(blocks, "call"))
+        reply.choices.push(Choice { blocks, reason })
+    } else {
+        let items = if source == "gemini" { native.get("candidates") } else { native.get("choices") }
+        for i in 0..items.count() {
+            let item = items.at(i)
+            let message = if source == "gemini" { item.get("content") } else { item.either("message", "delta") }
+            let blocks = read_message(message, source)
+            if blocks.is_empty() && item.get("text").string() { blocks.push(Block { kind: "text", text: item.text("text") }) }
+            index_calls(mut blocks)
+            let raw = item.either("finishReason", "finish_reason").value()
+            let reason = stop_reason(raw, has_kind(blocks, "call"))
+            reply.choices.push(Choice { index: choice_index(item, i), blocks, reason })
+        }
+        if reply.choices.is_empty() && native.get("promptFeedback").get("blockReason").exists() {
+            reply.choices.push(Choice { reason: "content_filter" })
+        }
+    }
+    if reply.choices.is_empty() { return .None }
+    .Some(reply)
+}
+
+priv fn output_id(id: str, index: u64, kind: str) -> str {
+    let prefix = if kind == "thinking" { "rs" } else if kind == "call" { "fc" } else { "msg" }
+    "${prefix}_${id}_${index}"
+}
+
+priv fn responses_reply(id: str, created: i64, model: str, status: str, reason: str,
+    move items: Vec<std.json.Value>, counts: Usage) -> std.json.Value {
+    let detail: std.json.Value = .Null
+    if status == "incomplete" {
+        let cause = if reason == "length" { "max_output_tokens" } else { "content_filter" }
+        detail = obj([("reason", .Str(cause))])
+    }
+    let usage_value = if status == "in_progress" { std.json.Value.Null } else { render_usage(counts, "responses") }
+    obj([
+        ("id", .Str(fallback(id, "resp_gateway"))), ("object", .Str("response")),
+        ("created_at", num(created)), ("model", string(model)), ("status", string(status)),
+        ("error", .Null), ("incomplete_details", detail), ("output", list(move items)), ("usage", usage_value),
+    ])
+}
+
+priv fn render_reply(reply: Reply, target: str, model: str) -> std.json.Value {
+    if reply.choices.is_empty() { return .Null }
+    let first = reply.choices[0]
+    if target == "responses" {
+        let status = render_reason(first.reason, target)
+        let output: Vec<std.json.Value> = []
+        for b in first.blocks {
+            let id = output_id(reply.id, output.len(), b.kind)
+            output.push(responses_item(b, "assistant", id, status))
+        }
+        return responses_reply(reply.id, reply.created, model, status, first.reason, move output, reply.usage)
+    }
+    if target == "claude" {
+        return obj([
+            ("id", .Str(fallback(reply.id, "msg_gateway"))), ("type", .Str("message")),
+            ("role", .Str("assistant")), ("model", string(model)), ("content", parts_json(first.blocks, target)),
+            ("stop_reason", .Str(render_reason(first.reason, target))), ("stop_sequence", .Null),
+            ("usage", render_usage(reply.usage, target)),
+        ])
+    }
+    let choices: Vec<std.json.Value> = []
+    for choice in reply.choices {
+        let reason = render_reason(choice.reason, target)
+        if target == "gemini" {
+            let content = obj([("role", .Str("model")), ("parts", parts_json(choice.blocks, target))])
+            choices.push(obj([("index", index_num(choice.index)), ("content", content), ("finishReason", .Str(reason))]))
+        } else {
+            choices.push(obj([
+                ("index", index_num(choice.index)), ("message", chat_message("assistant", choice.blocks)),
+                ("finish_reason", .Str(reason)),
+            ]))
+        }
+    }
+    if target == "gemini" {
+        return obj([
+            ("responseId", .Str(fallback(reply.id, "gateway"))), ("modelVersion", string(model)),
+            ("candidates", list(move choices)), ("usageMetadata", render_usage(reply.usage, target)),
+        ])
+    }
+    obj([
+        ("id", .Str(fallback(reply.id, "chatcmpl-gateway"))), ("object", .Str("chat.completion")),
+        ("created", num(reply.created)), ("model", string(model)),
+        ("choices", list(move choices)), ("usage", render_usage(reply.usage, target)),
+    ])
+}
+
+// Native replies keep arbitrary extensions and provider-specific items.
+// Rewrite only envelope model identifiers. Never edit user-visible text,
+// nested tool arguments, structured outputs or signed content blocks.
+priv fn alias_reply(root: Node, source: str, model: str, complete: bool) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = []
+    if root.get("model").present() || (complete && source != "gemini") { fields.push(("model", string(model))) }
+    if root.get("modelVersion").present() || (complete && source == "gemini") {
+        fields.push(("modelVersion", string(model)))
+    }
+    if root.get("model_version").present() { fields.push(("model_version", string(model))) }
+    for key in ["message", "response"] {
+        let nested = root.get(key)
+        if nested.object() && nested.get("model").present() {
+            fields.push((key.clone(), patch(nested, [], [("model", string(model))])))
+        }
+    }
+    patch(root, [], move fields)
+}
+
+pub fn response_with(body: str, ctx: Context) -> Option<str> {
+    let source = ctx.source
+    let target = ctx.target
+    let model = ctx.model
+    if !supported(source) || !supported(target) { return .None }
+    let parsed = parse_json(body)
+    if !parsed.is_object() { return .None }
+    let root = provider_payload(node(parsed), source)
+    if source == target && !ctx.legacy_thinking {
+        if envelope_status(root, "", 0) != 0 { return .None }
+        return .Some(alias_reply(root, source, model, true).encode())
+    }
+    let .Some(reply) = read_reply(root, source) else { return .None }
+    if ctx.legacy_thinking { process_prefill(mut reply) }
+    if reply.id.is_empty() { reply.id = ctx.id.clone() }
+    if reply.created == 0 { reply.created = std.num.max(ctx.created, 0i64) }
+    .Some(render_reply(reply, target, model).encode())
+}

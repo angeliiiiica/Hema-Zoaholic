@@ -3,6 +3,7 @@ import { ArrowLeft, ChevronRight, Download, Edit3, File, FileText, FolderOpen, F
 import { MarkdownRenderer } from '../components/MarkdownRenderer';
 import { toastError, toastSuccess } from '../components/Toast';
 import { apiFetch } from '../lib/api';
+import { useServerCapabilities } from '../lib/serverCapabilities';
 import { useAuthStore } from '../store/authStore';
 import { PlaneUnion } from './channels/components/PlaneUnion';
 import './Workspace.css';
@@ -74,6 +75,7 @@ async function downloadFile(file: FileEntry) {
 }
 
 export default function Workspace() {
+  const virtualFile = useServerCapabilities().workspace_document;
   const token = useAuthStore(state => state.token);
   const [directory, setDirectory] = useState<Directory>({ path: '' });
   const [result, setResult] = useState<TreeResult>();
@@ -248,6 +250,9 @@ export default function Workspace() {
         </button>}
       </>}>
         <div className="ws-entries" key={directory.path} aria-busy={!tree}>
+          {virtualFile && <p className="px-2 py-3 text-xs text-muted-foreground">
+            此处仅提供 {virtualFile} 配置视图。保存后立即生效。下载文件含密钥，请妥善保管。
+          </p>}
           {directory.path && <button className="ws-up" onClick={() => navigate(parts.slice(0, -1).join('/'))} disabled={busy}>
             <ArrowLeft />上一级
           </button>}

@@ -1,0 +1,63 @@
+namespace zoaholic.dialect
+
+priv fn samples() -> Vec<(str, str)> {
+    [
+        ("chat", r#"{"id":"a","model":"internal","choices":[{"index":0,"message":{"role":"assistant","content":"result","reasoning_content":"plan","tool_calls":[{"id":"c","type":"function","function":{"name":"solve","arguments":"{\"n\":1}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#),
+        ("claude", r#"{"id":"b","model":"internal","type":"message","role":"assistant","content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"result"},{"type":"tool_use","name":"solve","input":{"n":1},"id":"c"}],"stop_reason":"tool_use","usage":{"input_tokens":3,"output_tokens":2}}"#),
+        ("gemini", r#"{"responseId":"c","modelVersion":"internal","candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"plan"},{"text":"result"},{"functionCall":{"name":"solve","args":{"n":1}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2}}"#),
+        ("responses", r#"{"id":"d","object":"response","model":"internal","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"plan"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"result"}]},{"type":"function_call","name":"solve","call_id":"c","arguments":"{\"n\":1}"}],"status":"completed","usage":{"input_tokens":3,"output_tokens":2}}"#),
+    ]
+}
+
+test "sixteen reply pairs preserve visible text, reasoning, tools and token totals" {
+    for fixture in samples() {
+        for target in ["chat", "claude", "gemini", "responses"] {
+            let body = response(fixture.1, fixture.0, target, "public") ?? ""
+            assert !body.contains("internal")
+            assert body.contains("public")
+            assert body.contains("plan")
+            assert body.contains("result")
+            assert body.contains("solve")
+            assert usage(body, target) == Usage { input: 3, output: 2, total: 5 }
+            let parsed = parse_json(body)
+            let .Some(reply) = read_reply(node(parsed), target) else { assert false; return }
+            assert reply.choices[0].reason == "tool_calls"
+            assert reply.choices[0].blocks.len() == 3
+            assert reply.choices[0].blocks[2].text == r#"{"n":1}"#
+        }
+    }
+}
+
+test "response alias rewrites envelope fields without touching signed payloads" {
+    let body = r#"{"model":"secret-model","extension":{"model":"original"},"content":[{"type":"text","text":"secret-model"}],"usage":{"input_tokens":16}}"#
+    let parsed = parse_json(response(body, "claude", "claude", "public") ?? "")
+    let root = node(parsed)
+    assert root.text("model") == "public"
+    assert root.get("extension").text("model") == "original"
+    assert root.get("content").at(0).text("text") == "secret-model"
+    assert response(r#"{"error":{"code":"invalid_api_key"}}"#, "chat", "chat", "a").is_none()
+    assert response("{}", "chat", "gemini", "a").is_none()
+}
+
+test "length and safety finish reasons map across providers" {
+    let raw = r#"{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"part"}]},"finishReason":"MAX_TOKENS"},{"index":1,"finishReason":"SAFETY"}]}"#
+    let chat = parse_json(response(raw, "gemini", "chat", "user-model") ?? "")
+    let choices = node(chat).get("choices")
+    assert choices.count() == 2
+    assert choices.at(0).text("finish_reason") == "length"
+    assert choices.at(1).text("finish_reason") == "content_filter"
+    let resp = parse_json(response(raw, "gemini", "responses", "user-model") ?? "")
+    assert node(resp).text("status") == "incomplete"
+    assert node(resp).get("incomplete_details").text("reason") == "max_output_tokens"
+    let blocked = r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#
+    let refusal = parse_json(response(blocked, "gemini", "claude", "user-model") ?? "")
+    assert node(refusal).text("stop_reason") == "refusal"
+}
+
+test "returned image bytes are translated without external fetches" {
+    let native = r#"{"candidates":[{"content":{"parts":[{"text":"image"},{"inlineData":{"mimeType":"image/png","data":"AQ=="}}]}}]}"#
+    let chat = response(native, "gemini", "chat", "alias") ?? ""
+    assert chat.contains("data:image/png;base64,AQ==")
+    let claude = parse_json(response(chat, "chat", "claude", "alias") ?? "")
+    assert node(claude).get("content").at(1).get("source").text("data") == "AQ=="
+}

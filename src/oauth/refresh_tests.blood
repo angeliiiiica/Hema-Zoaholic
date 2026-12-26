@@ -1,0 +1,50 @@
+namespace zoaholic.oauth
+
+test "refresh is enabled only for configured issuers and expiring accounts" {
+    let data = r#"{"gateway":{"a":{"type":"codex","refresh_token":"fixture","status":"active","access_token":"current","expires_at":900}}}"#
+    let client = Client { engine: "codex", client_id: "demo", secret: "" }
+    let clients: Vec<Client> = [client]
+    let cooldown = Map.new<str, i64>()
+    assert next_rotation(data, clients, cooldown, 10_000).is_none()
+    assert next_rotation(data, [], cooldown, 800_000).is_none()
+    assert next_rotation(data, clients, cooldown, 800_000).is_some()
+    let identity = fingerprint("codex", "fixture")
+    cooldown.insert(identity, 900_000)
+    assert next_rotation(data, clients, cooldown, 850_000).is_none()
+    assert next_rotation(data, clients, cooldown, 901_000).is_some()
+    assert next_rotation(data.replace("active", "disabled"), clients, cooldown, 901_000).is_none()
+    assert issuer("unsupported").is_empty()
+    assert issuer("codex").starts_with("https://")
+}
+
+test "token replies update matching references only and reject invalid fields" {
+    let data = r#"{"one":{"a":{"type":"codex","refresh_token":"old","status":"needs_refresh","plan":"stable"}},"two":{"b":{"type":"codex","refresh_token":"new","status":"active"}}}"#
+    let flight = Flight { engine: "codex", refresh: "old", identity: "temporary" }
+    let response = r#"{"access_token":"fresh","refresh_token":"next","expires_in":900,"plan":"untrusted","ignored":"untrusted"}"#
+    let output = apply_rotation(data, flight, response, 10_000)
+    let one = zoaholic.json.get(zoaholic.json.get(output, "one"), "a")
+    assert zoaholic.json.text(one, "access_token") == "fresh"
+    assert zoaholic.json.text(one, "refresh_token") == "next"
+    assert zoaholic.json.text(one, "status") == "active"
+    assert zoaholic.json.integer(one, "expires_at", 0) == 910
+    assert zoaholic.json.text(one, "plan") == "stable"
+    assert !output.contains("untrusted")
+    assert zoaholic.json.get(output, "two") == zoaholic.json.get(data, "two")
+    assert apply_rotation(output, flight, response, 11_000).is_empty()
+    assert apply_rotation(data, flight, response.replace("900", "-1"), 0).is_empty()
+    assert apply_rotation(data, flight, response.replace("fresh", "bad value"), 0).is_empty()
+    assert apply_rotation(data, flight, r#"{"error":"temporarily_unavailable"}"#, 0).is_empty()
+}
+
+test "refresh request encoding is specific to the issuer" {
+    let form = Client { engine: "gemini-cli", client_id: "test+client", secret: "test&only" }
+    let payload = request_body(form, "v=2")
+    assert payload.contains("client_id=test%2Bclient")
+    assert payload.contains("refresh_token=v%3D2")
+    assert payload.contains("client_secret=test%26only")
+    let client = Client { engine: "claude-code", client_id: "test", secret: "" }
+    let data = request_body(client, "value")
+    assert zoaholic.json.text(data, "grant_type") == "refresh_token"
+    assert zoaholic.json.get(data, "client_secret").is_empty()
+    assert enabled([form, client]) == r#"["gemini-cli","claude-code"]"#
+}

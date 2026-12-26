@@ -1,0 +1,35 @@
+namespace zoaholic
+
+test "scheduled cleanup handles fixed offsets, restarts and the local midnight boundary" {
+    let first = 86400i64 * 200 + 3 * 3600
+    let prefs = r#"{"log_retention_mode":"auto_delete"}"#
+    assert due(prefs, first - 1, 0).is_none()
+    assert due(prefs, first, 0).is_some()
+    assert due(prefs, first + 601, 0).is_none()
+    assert due(prefs, first + 600, first).is_none()
+    if due(prefs, first + 599, 0) is .Some(job) {
+        assert job.cutoff == first - 30 * 86400
+    } else { assert false }
+    let shifted = r#"{"log_retention_mode":"auto_delete","log_retention_run_at":"23:59","log_retention_days":2,"log_retention_timezone":"+05:30"}"#
+    let midnight = 86400i64 * 201 - 19800
+    assert due(shifted, midnight - 61, 0).is_none()
+    if due(shifted, midnight + 1, 0) is .Some(job) {
+        assert job.target == midnight - 60
+        assert job.cutoff == job.target - 2 * 86400
+    } else { assert false }
+    assert utc_offset("-14:00") == .Some(-50400)
+}
+
+test "manual mode and invalid retention policies never trigger a scheduled deletion" {
+    let at = 86400i64 * 10000 + 10800
+    assert due("{}", at, 0).is_none()
+    assert due(r#"{"log_retention_mode":"manual"}"#, at, 0).is_none()
+    for extra in [r#""log_retention_timezone":"invalid""#, r#""log_retention_days":-1"#,
+                  r#""log_retention_days":"3""#, r#""log_retention_days":0"#,
+                  r#""log_retention_timezone":false"#, r#""log_retention_run_at":"3am""#] {
+        assert due("{\"log_retention_mode\":\"auto_delete\",$extra}", at, 0).is_none()
+    }
+    for bad in ["+14:01", "-20:00", "0000", "+07:60", "+0:00", "Asia/Shanghai"] {
+        assert utc_offset(bad).is_none()
+    }
+}

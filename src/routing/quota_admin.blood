@@ -1,0 +1,140 @@
+namespace zoaholic.routing
+
+@derive(Copy)
+priv struct Summary {
+    priv current: f64 = 0.0
+    priv remaining: f64 = 1.0
+    priv subjects: u64 = 0
+    priv reset_at: i64 = 0
+}
+
+priv fn summarize(state: State, limit: Limit, now_ms: i64) -> Summary {
+    let result = Summary {}
+    for id in state.buckets.keys_view() {
+        let .Some(bucket) = state.buckets.get_view(id) else { continue }
+        if bucket.owner != limit.owner || bucket.status != limit.status ||
+            bucket.period != limit.period || bucket.fixed != limit.fixed || expired(bucket, now_ms) { continue }
+        let current = active_value(bucket, limit.metric == "ip", now_ms)
+        result.subjects += 1
+        if current >= result.current {
+            result.current = current
+            if bucket.fixed && bucket.period > 0 { result.reset_at = bucket.start + bucket.period }
+        }
+    }
+    result.remaining = if limit.amount <= 0.0 { 0.0 } else {
+        std.num.clamp(1.0 - result.current / limit.amount, 0.0, 1.0)
+    }
+    result
+}
+
+priv fn describe_limit(limit: Limit, stats: Summary, now_ms: i64) -> str {
+    let period = if limit.period == 0 { r#""inf""# } else { "${limit.period / 1000}" }
+    let window = if limit.fixed { "fixed" } else { "sliding" }
+    let amount = std.json.encode(limit.amount)
+    let current = std.json.encode(stats.current)
+    let remaining = std.json.encode(std.num.max(limit.amount - stats.current, 0.0))
+    let ratio = std.json.encode(stats.remaining)
+    let label = zoaholic.json.quote(limit.label)
+    let out = "{\"current\":$current,\"limit\":$amount,\"period\":$period,\"window\":\"$window\",\"remaining\":$remaining,\"label\":$label,\"remaining_ratio\":$ratio,\"subjects\":${stats.subjects}}"
+    if stats.reset_at > now_ms {
+        out = zoaholic.json.set(out, "reset_at", std.json.encode(stats.reset_at.to_f64() / 1000.0))
+        out = zoaholic.json.set(out, "reset_in", std.json.encode((stats.reset_at - now_ms).to_f64() / 1000.0))
+    }
+    if !limit.rule.is_empty() {
+        let by = zoaholic.json.get(limit.rule, "group_by")
+        let filters = zoaholic.json.get(limit.rule, "where")
+        let aggregate = if limit.metric == "request" { "count" } else if limit.metric == "ip" { "count_distinct" } else { "sum" }
+        out = zoaholic.json.set(out, "measure", zoaholic.json.quote(limit.metric))
+        out = zoaholic.json.set(out, "aggregate", zoaholic.json.quote(aggregate))
+        out = zoaholic.json.set(out, "group_by", if absent(by) { "[]" } else { by })
+        out = zoaholic.json.set(out, "where", if absent(filters) { "{}" } else { filters })
+        out = zoaholic.json.set(out, "id", zoaholic.json.quote(limit.status.strip_prefix("rule:") ?? ""))
+    }
+    out
+}
+
+priv fn status_for(state: State, limits: Vec<Limit>, now_ms: i64) -> str {
+    let names: Set<str> = Set.new()
+    let rows: Vec<zoaholic.json.Field> = []
+    for limit in limits {
+        if !names.insert(limit.status.clone()) { continue }
+        let windows: Vec<str> = []
+        let worst = 2.0
+        let primary = "{}"
+        for rule in limits {
+            if rule.status != limit.status { continue }
+            let stats = summarize(state, rule, now_ms)
+            let value = describe_limit(rule, stats, now_ms)
+            if stats.remaining < worst {
+                worst = stats.remaining
+                primary = value.clone()
+            }
+            windows.push(value)
+        }
+        if !limit.rule.is_empty() || windows.len() > 1 {
+            primary = zoaholic.json.set(primary, "limits", zoaholic.json.array(windows))
+        }
+        rows.push(zoaholic.json.Field { key: limit.status.clone(), value: primary })
+    }
+    zoaholic.json.object(rows)
+}
+
+priv fn inherited_row(tree: Forest, slot: u64) -> str {
+    let row = ""
+    for i in ancestry(tree, slot) { row = inherit(row, tree.keys[i]) }
+    row
+}
+
+/// This privileged endpoint preserves the existing console's credential
+/// lookup keys. Never expose the same data on a public statistics endpoint.
+pub fn quota_status(state: State, config: str, now_ms: i64) -> str {
+    let tree = forest(config)
+    let rows = effective_rows(tree)
+    let statuses: Vec<zoaholic.json.Field> = []
+    let paid: Vec<zoaholic.json.Field> = []
+    for i in 0..tree.keys.len() {
+        let key = tree.keys[i]
+        let row = rows[i]
+        let prefs = zoaholic.json.get(row, "preferences")
+        let limits: Vec<Limit> = []
+        if !add_policy(mut limits, key.id, prefs) || limits.is_empty() { continue }
+        let status = status_for(state, limits, now_ms)
+        let credits = zoaholic.json.number(prefs, "credits", -1.0)
+        if credits >= 0.0 {
+            let cost = zoaholic.json.number(zoaholic.json.get(status, "key:cost:default"), "current", 0.0)
+            let created = zoaholic.json.quote(zoaholic.json.text(prefs, "created_at"))
+            let active = enabled(row) && cost < credits
+            let value = "{\"credits\":${std.json.encode(credits)},\"created_at\":$created,\"total_cost\":${std.json.encode(cost)},\"enabled\":$active,\"all_tokens_info\":[]}"
+            paid.push(zoaholic.json.Field { key: key.token.clone(), value })
+        }
+        statuses.push(zoaholic.json.Field { key: key.token.clone(), value: status })
+    }
+    "{\"api_keys_states\":${zoaholic.json.object(paid)},\"quota_states\":${zoaholic.json.object(statuses)}}"
+}
+
+pub fn reset_quota(mut state: State, config: str, api_key: str, status_key: str, now_ms: i64) -> str {
+    if api_key.is_empty() || status_key.is_empty() { return "" }
+    let tree = forest(config)
+    for i in 0..tree.keys.len() {
+        let key = tree.keys[i]
+        if key.token != api_key { continue }
+        let prefs = zoaholic.json.get(inherited_row(tree, i), "preferences")
+        let limits: Vec<Limit> = []
+        if !add_policy(mut limits, key.id, prefs) { return "" }
+        let valid = for item in limits {
+            if item.status == status_key { break true }
+        } else { false }
+        if !valid { return "" }
+        let ids: Vec<str> = []
+        for id in state.buckets.keys_view() {
+            if state.buckets.get_view(id) is .Some(bucket) && bucket.owner == key.id && bucket.status == status_key {
+                ids.push(id.clone())
+            }
+        }
+        for id in ids { let _ = state.buckets.remove(id) }
+        let reset = "{\"status_key\":${zoaholic.json.quote(status_key)},\"affected\":${ids.len()}}"
+        let status = status_for(state, limits, now_ms)
+        return "{\"success\":true,\"reset\":$reset,\"quota_state\":$status}"
+    }
+    ""
+}

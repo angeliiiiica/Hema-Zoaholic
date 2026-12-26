@@ -1,0 +1,164 @@
+namespace zoaholic.dialect
+
+priv struct ToolSet {
+    functions: Vec<std.json.Value> = []
+    choice: str = ""
+    name: str = ""
+    parallel: Option<bool> = .None
+}
+
+priv fn read_definition(n: Node, target: str) -> std.json.Value {
+    let item = if n.get("function").object() { n.get("function") } else { n }
+    let name = item.text("name")
+    if name.is_empty() { return .Null }
+    let fields: Vec<(str, std.json.Value)> = [("name", .Str(name))]
+    copy_field(mut fields, "description", item.get("description"))
+    let params = item.either("parameters", "input_schema")
+    if !params.exists() { params = item.either("parametersJsonSchema", "parameters_json_schema") }
+    let schema = if !params.object() {
+        obj([("type", .Str("object")), ("properties", obj([]))])
+    } else if target == "gemini" { gemini_schema(params) }
+    else { params.json() }
+    if schema.is_null() { return .Null }
+    if target == "claude" { fields.push(("input_schema", schema)) }
+    else { fields.push(("parameters", schema)) }
+    if target == "chat" || target == "responses" { copy_field(mut fields, "strict", item.get("strict")) }
+    if target == "chat" { return obj([("type", .Str("function")), ("function", obj(move fields))]) }
+    if target == "responses" { fields.push(("type", .Str("function"))) }
+    obj(move fields)
+}
+
+priv fn read_tools(n: Node, source: str, target: str) -> Option<ToolSet> {
+    let tools = n.either("tools", "functions")
+    let selected = n.either("tool_choice", "function_call")
+    let result = ToolSet {}
+    let choice = if selected.string() { selected.value() } else { selected.text("type") }
+    let name = selected.text("name")
+    if name.is_empty() { name = selected.get("function").text("name") }
+    if choice == "any" { choice = "required" }
+    if choice == "tool" || !name.is_empty() { choice = "function" }
+    if choice == "function" && name.is_empty() { return .None }
+    if n.get("parallel_tool_calls").exists() { result.parallel = .Some(n.get("parallel_tool_calls").boolean()) }
+    if selected.get("disable_parallel_tool_use").exists() {
+        result.parallel = .Some(!selected.get("disable_parallel_tool_use").boolean())
+    }
+    let allow: Vec<str> = []
+    let restricted = false
+    if source == "gemini" {
+        let config = n.either("toolConfig", "tool_config").either("functionCallingConfig", "function_calling_config")
+        let mode = config.text("mode").ascii_lower_str()
+        if mode == "auto" || mode == "none" { choice = mode.clone() }
+        if mode == "any" || mode == "validated" {
+            choice = if mode == "any" { "required" } else { "auto" }
+            let names = config.either("allowedFunctionNames", "allowed_function_names")
+            if names.present() {
+                if names.count() == 0 { return .None }
+                restricted = true
+                for i in 0..names.count() {
+                    let candidate = names.at(i).value()
+                    if candidate.trim().is_empty() { return .None }
+                    allow.push(candidate)
+                }
+            }
+        }
+    }
+    // Responses allowed_tools restricts the eligible functions while still
+    // sending the full definitions on the native wire.
+    if choice == "allowed_tools" || selected.get("allowed_tools").object() {
+        let filter = if selected.get("allowed_tools").object() { selected.get("allowed_tools") } else { selected }
+        let names = filter.get("tools")
+        restricted = true
+        choice = fallback(filter.text("mode"), "auto")
+        for i in 0..names.count() {
+            let tool = names.at(i)
+            let candidate = fallback(tool.text("name"), tool.get("function").text("name"))
+            if candidate.trim().is_empty() { return .None }
+            allow.push(candidate)
+        }
+    }
+    let first = ""
+    let found = false
+    for i in 0..tools.count() {
+        let group = tools.at(i)
+        let declarations = group.either("functionDeclarations", "function_declarations")
+        if !declarations.array() { declarations = group.either("functionDeclaration", "function_declaration") }
+        let count = if source == "gemini" { declarations.count() } else { 1u64 }
+        for j in 0..count {
+            let tool = if source == "gemini" { declarations.at(j) } else { group }
+            let kind = tool.text("type")
+            if !kind.is_empty() && kind != "function" && kind != "custom" { continue }
+            let key = fallback(tool.text("name"), tool.get("function").text("name"))
+            if key.is_empty() { continue }
+            if restricted && !allow.contains(key) { continue }
+            if key == name { found = true }
+            if first.is_empty() { first = key.clone() }
+            let declaration = read_definition(tool, target)
+            if declaration.is_null() { return .None }
+            result.functions.push(declaration)
+        }
+    }
+    if choice == "function" && !found { return .None }
+    if restricted {
+        if result.functions.is_empty() { return .None }
+        if result.functions.len() == 1 && choice == "required" { choice = "function"; name = first }
+    }
+    result.choice = choice.clone()
+    result.name = name.clone()
+    .Some(result)
+}
+
+priv fn gemini_tool_config(google: Node, choice: str, name: str, has_tools: bool) -> std.json.Value {
+    let config = google.either("toolConfig", "tool_config")
+    let explicit = config.either("functionCallingConfig", "function_calling_config")
+    let details: Vec<(str, std.json.Value)> = []
+    if explicit.object() {
+        copy_field(mut details, "mode", explicit.get("mode"))
+        copy_field(mut details, "allowedFunctionNames", explicit.either("allowedFunctionNames", "allowed_function_names"))
+        copy_field(mut details, "streamFunctionCallArguments", explicit.either("streamFunctionCallArguments", "stream_function_call_arguments"))
+    } else if has_tools {
+        let mode = if choice == "none" { "NONE" }
+            else if choice == "required" || choice == "function" { "ANY" } else { "AUTO" }
+        details.push(("mode", .Str(mode)))
+        if choice == "function" { details.push(("allowedFunctionNames", list([string(name)]))) }
+    }
+    let fields: Vec<(str, std.json.Value)> = []
+    if !details.is_empty() { fields.push(("functionCallingConfig", obj(move details))) }
+    copy_field(mut fields, "retrievalConfig", config.either("retrievalConfig", "retrieval_config"))
+    if fields.is_empty() { .Null } else { obj(move fields) }
+}
+
+priv fn add_tools(mut fields: Vec<(str, std.json.Value)>, move tools: ToolSet, target: str, thinking: bool, google: Node) {
+    let choice = tools.choice
+    if target == "gemini" {
+        let config = gemini_tool_config(google, choice, tools.name, !tools.functions.is_empty())
+        if !config.is_null() { fields.push(("toolConfig", config)) }
+        if !tools.functions.is_empty() {
+            let group = obj([("functionDeclarations", list(move tools.functions))])
+            fields.push(("tools", list([group])))
+        }
+        return
+    }
+    if tools.functions.is_empty() { return }
+    fields.push(("tools", list(move tools.functions)))
+    if target == "claude" {
+        if choice == "required" { choice = "any" }
+        if choice == "function" { choice = "tool" }
+        if thinking && (choice == "any" || choice == "tool") { choice = "auto" }
+        if choice.is_empty() && tools.parallel.is_some() { choice = "auto" }
+        if choice.is_empty() { return }
+        let config: Vec<(str, std.json.Value)> = [("type", string(choice))]
+        if choice == "tool" { config.push(("name", .Str(tools.name))) }
+        if tools.parallel is .Some(enabled) {
+            if choice != "none" { config.push(("disable_parallel_tool_use", .Bool(!enabled))) }
+        }
+        fields.push(("tool_choice", obj(move config)))
+        return
+    }
+    if tools.parallel is .Some(enabled) { fields.push(("parallel_tool_calls", .Bool(enabled))) }
+    if choice == "function" {
+        let config = if target == "chat" {
+            obj([("type", .Str("function")), ("function", obj([("name", .Str(tools.name))]))])
+        } else { obj([("type", .Str("function")), ("name", .Str(tools.name))]) }
+        fields.push(("tool_choice", config))
+    } else if !choice.is_empty() { fields.push(("tool_choice", .Str(choice))) }
+}

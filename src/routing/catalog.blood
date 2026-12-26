@@ -1,0 +1,381 @@
+namespace zoaholic.routing
+
+priv struct Channel {
+    priv name: str
+    priv pool: str
+    priv engine: str
+    priv base: str
+    priv prefs: str
+    priv groups: Vec<str>
+    priv prefix: str
+    priv models: Map<str, str> = Map.new()
+    priv secrets: Vec<str> = []
+    priv indices: Map<str, i64> = Map.new()
+    priv byok: bool = false
+    priv sharing: bool = false
+    priv tools: bool = true
+    priv weight: i64 = 0
+    priv account: str = ""
+    priv project: str = ""
+    priv location: str = ""
+    priv auth_mode: str = ""
+    priv aws_location: str = ""
+    priv aws_pair: str = ""
+    priv aws_session: str = ""
+}
+
+priv struct Inventory {
+    priv local: LocalKeys = LocalKeys {}
+    priv names: Set<str> = Set.new()
+    priv channels: Vec<Channel> = []
+    priv virtuals: str = ""
+}
+
+priv struct Candidate {
+    priv slot: u64
+    priv upstream: str
+    priv priority: u64
+    priv weight: i64
+}
+
+priv fn mapping(mut ch: Channel, upstream: str, alias_name: str) {
+    if upstream.is_empty() || alias_name.is_empty() { return }
+    let public_id = if alias_name == "*" { "*" } else { "${ch.prefix}$alias_name" }
+    ch.models.insert(public_id, upstream.clone())
+}
+
+priv fn credential_value(entry: str) -> str {
+    if is_object(entry) {
+        let pairs = zoaholic.json.fields(entry)
+        if pairs.len() == 1 { return pairs[0].key.trim() }
+        return ""
+    }
+    if !entry.is_empty() && std.text.is_ascii_digit(entry.byte(0)) { return entry.clone() }
+    zoaholic.json.unquote(entry).trim()
+}
+
+priv fn shares_credentials(parent: str, sub: str) -> bool {
+    absent(sub) || sub == r#""""# || sub == "[]" || sub == parent
+}
+
+priv fn credentials(mut ch: Channel, api: str) {
+    let entries = single_or_array(api)
+    if is_array(api) && entries.contains(r#""*""#) {
+        ch.byok = true
+    } else if entries.is_empty() || api == r#""""# {
+        // A configured keyless endpoint is distinct from a fully disabled pool.
+        ch.secrets.push("")
+    } else {
+        let seen: Set<str> = Set.new()
+        let disabled: Set<str> = Set.new()
+        let keys: Vec<str> = []
+        for i in 0..entries.len() {
+            let secret = credential_value(entries[i])
+            if secret.starts_with("!") {
+                let _ = disabled.insert(secret[1..secret.len()].clone())
+            } else if !secret.is_empty() && secret != "*" && seen.insert(secret.clone()) {
+                ch.indices.insert(secret.clone(), i.to_i64())
+                keys.push(secret)
+            }
+        }
+        for key in keys {
+            if !disabled.contains(key) { ch.secrets.push(key.clone()) }
+        }
+    }
+}
+
+priv fn build_channel(raw: str, name: str, pool: str) -> Channel {
+    let prefs = zoaholic.json.get(raw, "preferences")
+    let sharing = zoaholic.json.get(prefs, "pool_sharing")
+    let engine = lower(zoaholic.json.text(raw, "engine"))
+    let ak = zoaholic.json.text(raw, "aws_access_key").trim()
+    let sk = zoaholic.json.text(raw, "aws_secret_key").trim()
+    let project = preferred(raw, prefs, "project_id")
+    if project.is_empty() { project = preferred(raw, prefs, "project") }
+    let account = preferred(raw, prefs, "cf_account_id")
+    if account.is_empty() { account = preferred(raw, prefs, "account_id") }
+    let ch = Channel {
+        name: name.clone(), pool: pool.clone(), groups: groups_for(raw, true),
+        engine: if engine.is_empty() { "openai" } else { engine },
+        base: zoaholic.json.text(raw, "base_url").trim(),
+        prefix: zoaholic.json.text(raw, "model_prefix").trim(),
+        tools: zoaholic.json.flag(raw, "tools", true),
+        sharing: sharing == "true" || sharing == "1" || bool_text(lower(zoaholic.json.unquote(sharing))),
+        account, project, auth_mode: lower(zoaholic.json.text(raw, "auth_mode")),
+        aws_location: lower(preferred(raw, prefs, "aws_region")),
+        aws_pair: if ak.is_empty() || sk.is_empty() { "" } else { "$ak:$sk" },
+        aws_session: zoaholic.json.text(raw, "aws_session_token").trim(),
+        location: preferred(raw, prefs, "location"),
+        weight: std.num.clamp(zoaholic.json.integer(prefs, "weight", 0), 0, 1_000_000),
+        prefs,
+    }
+    for model in single_or_array(zoaholic.json.get(raw, "model")) {
+        if is_object(model) {
+            for f in zoaholic.json.fields(model) {
+                mapping(mut ch, f.key.trim(), zoaholic.json.unquote(f.value).trim())
+            }
+        } else {
+            let value = zoaholic.json.unquote(model).trim()
+            mapping(mut ch, value, value)
+        }
+    }
+    credentials(mut ch, zoaholic.json.get(raw, "api"))
+    ch
+}
+
+priv fn subchannel_name(parent: str, sub: str, index: u64, mut siblings: Set<str>) -> str {
+    let engine = zoaholic.json.text(sub, "engine").trim()
+    if engine.is_empty() { return "" }
+    let name = zoaholic.json.text(sub, "provider").trim()
+    if name.is_empty() { name = "$parent:$engine" }
+    if siblings.contains(name) { name.push(":$index") }
+    if !siblings.insert(name.clone()) { return "" }
+    name
+}
+
+/// Flatten sub-channels once. Sub-channels inherit the parent's credentials
+/// and rotation cursor unless they explicitly provide a different pool.
+priv fn inventory(config: str) -> Inventory {
+    let prefs = zoaholic.json.get(config, "preferences")
+    let out = Inventory { virtuals: zoaholic.json.get(prefs, "virtual_models"), local: local_keys(config) }
+    for raw in zoaholic.json.items(zoaholic.json.get(config, "providers")) {
+        let name = zoaholic.json.text(raw, "provider").trim()
+        if name.is_empty() || !out.names.insert(name.clone()) { continue }
+        let active = enabled(raw) && safe_provider(out.local, raw)
+        if active { out.channels.push(build_channel(raw, name, name)) }
+        let sub_channels = zoaholic.json.items(zoaholic.json.get(raw, "sub_channels"))
+        let siblings: Set<str> = Set.new()
+        for i in 0..sub_channels.len() {
+            let sub = sub_channels[i]
+            let sub_name = subchannel_name(name, sub, i, mut siblings)
+            if sub_name.is_empty() || !out.names.insert(sub_name.clone()) || !active || !enabled(sub) { continue }
+            if private_identifier(out.local, sub_name) || !safe_provider(out.local, sub) { continue }
+            let row = zoaholic.json.merge(zoaholic.json.remove(raw, "sub_channels"), sub)
+            let sub_api = zoaholic.json.get(sub, "api")
+            let parent_api = zoaholic.json.get(raw, "api")
+            let shared = shares_credentials(parent_api, sub_api)
+            if shared { row = zoaholic.json.set(row, "api", parent_api) }
+            for field in ["base_url", "model_prefix", "groups"] {
+                let local = zoaholic.json.get(sub, field)
+                if absent(local) || local == r#""""# || local == "[]" {
+                    row = zoaholic.json.set(row, field, zoaholic.json.get(raw, field))
+                }
+            }
+            row = zoaholic.json.set(row, "model", zoaholic.json.get(sub, "model"))
+            let combined = zoaholic.json.merge(zoaholic.json.get(raw, "preferences"), zoaholic.json.get(sub, "preferences"))
+            row = zoaholic.json.set(row, "preferences", combined)
+            if shared { out.channels.push(build_channel(row, sub_name, name)) }
+            else { out.channels.push(build_channel(row, sub_name, sub_name)) }
+        }
+    }
+    out
+}
+
+priv fn overlap(a: Vec<str>, b: Vec<str>) -> bool {
+    for group in a { if b.contains(group) { return true } }
+    false
+}
+
+priv fn matches_prefix(pattern: str, value: str) -> bool {
+    if pattern.ends_with("*") { return value.starts_with(pattern[0..pattern.len() - 1]) }
+    pattern == value
+}
+
+priv fn excluded(policy: Policy, provider: str, model: str) -> bool {
+    for rule in policy.exclusions {
+        if matches_prefix(rule, model) { return true }
+        if (try rule.split_once("/")).ok() is .Some(parts) &&
+            parts.before == provider && matches_prefix(parts.after, model) { return true }
+    }
+    false
+}
+
+priv fn usable(access: Access, ch: Channel) -> bool {
+    if access.status != 200 || access.chain.is_empty() { return false }
+    if ch.byok && access.byok.is_empty() { return false }
+    if !ch.byok && ch.secrets.is_empty() { return false }
+    for level in access.chain {
+        if !overlap(level.groups, ch.groups) || level.blocked.contains(ch.name) { return false }
+    }
+    true
+}
+
+/// Interpret the slash as a channel qualifier only for a configured name.
+/// Angle brackets force a literal, even when its namespace names a channel.
+priv fn model_granted(names: Set<str>, policy: Policy, channel: str, model: str) -> bool {
+    if !policy.delegate.is_empty() { return scoped_model(policy, model) }
+    for rule in policy.models {
+        if rule == "all" { return true }
+        if rule.starts_with("<") && rule.ends_with(">") {
+            if rule[1..rule.len() - 1] == model { return true }
+            continue
+        }
+        if (try rule.split_once("/")).ok() is .Some(parts) && names.contains(parts.before) {
+            if parts.before == channel && (parts.after == "*" || parts.after == model || rule == model) {
+                return true
+            }
+        } else if rule == model { return true }
+    }
+    false
+}
+
+/// Every ancestor must authorize the *same* resolved provider and public
+/// model. Wildcard expansion cannot substitute another model at the same host.
+priv fn permits(inv: Inventory, access: Access, ch: Channel, requested: str, name: str, upstream: str, virtual: bool) -> bool {
+    if private_identifier(inv.local, requested) || private_identifier(inv.local, name) ||
+       private_identifier(inv.local, upstream) { return false }
+    for level in access.chain {
+        if excluded(level, ch.name, requested) || excluded(level, ch.name, name) ||
+            excluded(level, ch.name, upstream) { return false }
+        if !level.delegate.is_empty() && (excluded(level, level.delegate, requested) ||
+            excluded(level, level.delegate, name) || excluded(level, level.delegate, upstream)) { return false }
+        if virtual {
+            if !scoped_model(level, requested) { return false }
+        } else if !model_granted(inv.names, level, ch.name, name) { return false }
+    }
+    true
+}
+
+priv fn lookup(ch: Channel, name: str) -> str {
+    if ch.models.lookup(name) is .Some(item) { return item }
+    if ch.sharing && !ch.prefix.is_empty() && !name.starts_with(ch.prefix) {
+        if ch.models.lookup("${ch.prefix}$name") is .Some(item) { return item }
+    }
+    if ch.models.contains("*") && !name.ends_with("*") {
+        if ch.prefix.is_empty() || ch.sharing && !name.starts_with(ch.prefix) { return name.clone() }
+        if name.starts_with(ch.prefix) { return name[ch.prefix.len()..name.len()].clone() }
+    }
+    ""
+}
+
+priv fn add_candidate(mut found: Vec<Candidate>, mut seen: Set<str>, inv: Inventory, access: Access, slot: u64,
+                      requested: str, alias_name: str, upstream: str, priority: u64, virtual: bool) {
+    if upstream.is_empty() || upstream == "*" { return }
+    let ch = inv.channels[slot]
+    if !permits(inv, access, ch, requested, alias_name, upstream, virtual) { return }
+    if !seen.insert("$slot:$upstream") { return }
+    found.push(Candidate { slot, upstream: upstream.clone(), priority, weight: ch.weight })
+}
+
+/// Virtual nodes are priority groups. A terminal group keeps the ordinary
+/// provider pool available for fallback without revisiting an attempted pair.
+priv fn candidates(inv: Inventory, access: Access, model: str) -> Vec<Candidate> {
+    let found: Vec<Candidate> = []
+    let seen: Set<str> = Set.new()
+    let virtual = zoaholic.json.get(inv.virtuals, model)
+    let last: u64 = 0
+    if is_object(virtual) {
+        for level in access.chain {
+            if !scoped_model(level, model) { return [] }
+        }
+        if enabled(virtual) {
+            for node in zoaholic.json.items(zoaholic.json.get(virtual, "chain")) {
+                let is_channel = lower(zoaholic.json.text(node, "type")) == "channel"
+                let value = zoaholic.json.text(node, "value").trim()
+                let target = if is_channel { zoaholic.json.text(node, "model").trim() } else { value.clone() }
+                if is_channel && target.is_empty() { target = model.clone() }
+                for i in 0..inv.channels.len() {
+                    let ch = inv.channels[i]
+                    if (is_channel && value != ch.name) || !usable(access, ch) { continue }
+                    add_candidate(mut found, mut seen, inv, access, i, model, target, lookup(ch, target), last, true)
+                }
+                last += 1
+            }
+        }
+    }
+    for i in 0..inv.channels.len() {
+        let ch = inv.channels[i]
+        if !usable(access, ch) { continue }
+        if model.ends_with("*") {
+            for name in ch.models.keys_view() {
+                if name != "*" && matches_prefix(model, name) {
+                    add_candidate(mut found, mut seen, inv, access, i, model, name, lookup(ch, name), last, false)
+                }
+            }
+        } else {
+            add_candidate(mut found, mut seen, inv, access, i, model, model, lookup(ch, model), last, false)
+        }
+    }
+    found
+}
+
+priv fn visible_names(inv: Inventory, access: Access) -> Vec<str> {
+    let names: Set<str> = Set.new()
+    for ch in inv.channels {
+        if !usable(access, ch) { continue }
+        for name in ch.models.keys_view() {
+            if name != "*" && !names.contains(name) && !is_object(zoaholic.json.get(inv.virtuals, name)) &&
+                permits(inv, access, ch, name, name, lookup(ch, name), false) {
+                let _ = names.insert(name.clone())
+            }
+        }
+    }
+    for entry in zoaholic.json.fields(inv.virtuals) {
+        if enabled(entry.value) && !candidates(inv, access, entry.key).is_empty() {
+            let _ = names.insert(entry.key.clone())
+        }
+    }
+    let out: Vec<str> = []
+    for name in names.items_view() { out.push(name.clone()) }
+    out
+}
+
+priv fn present_names(names: Vec<str>, dialect: str) -> str {
+    let rows: Vec<str> = []
+    let ordered = names.clone()
+    ordered.sort()
+    let prior = ""
+    for name in ordered {
+        if name.is_empty() || name == prior { continue }
+        prior = name.clone()
+        let value = zoaholic.json.quote(name)
+        if dialect == "gemini" {
+            let prefixed = zoaholic.json.quote("models/$name")
+            rows.push("{\"name\":$prefixed,\"displayName\":$value,\"supportedGenerationMethods\":[\"generateContent\",\"streamGenerateContent\"]}")
+        } else if dialect == "claude" {
+            rows.push("{\"id\":$value,\"type\":\"model\",\"display_name\":$value,\"created_at\":\"2024-07-09T00:00:00Z\"}")
+        } else {
+            rows.push("{\"id\":$value,\"object\":\"model\",\"created\":1720524448858,\"owned_by\":\"Zoaholic\"}")
+        }
+    }
+    let data = zoaholic.json.array(rows)
+    if dialect == "gemini" { return "{\"models\":$data}" }
+    if dialect == "claude" {
+        let first = if rows.is_empty() { "null" } else { zoaholic.json.get(rows[0], "id") }
+        let last = if rows.is_empty() { "null" } else { zoaholic.json.get(rows[rows.len() - 1], "id") }
+        return "{\"data\":$data,\"has_more\":false,\"first_id\":$first,\"last_id\":$last}"
+    }
+    "{\"object\":\"list\",\"data\":$data}"
+}
+
+pub fn models(config: str, access: Access, dialect: str) -> str {
+    let inv = inventory(config)
+    present_names(all_visible_names(config, inv, access), dialect)
+}
+
+/// For the admin editor's group picker. This is intentionally independent
+/// of any selected caller's credentials and cannot authorize a request.
+pub fn models_by_groups(config: str, groups: str) -> str {
+    let allowed = texts(groups)
+    if allowed.is_empty() { allowed.push("default") }
+    let names: Set<str> = Set.new()
+    let inv = inventory(config)
+    for ch in inv.channels {
+        if !overlap(allowed, ch.groups) { continue }
+        let aliases: Set<str> = Set.new()
+        for name in ch.models.keys_view() {
+            if ch.models.lookup(name) is .Some(mapped) && mapped != name {
+                let _ = aliases.insert(mapped)
+            }
+        }
+        for name in ch.models.keys_view() {
+            if name != "*" && !aliases.contains(name) && !private_identifier(inv.local, name) {
+                let _ = names.insert(name.clone())
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for name in names.items_view() { out.push(name.clone()) }
+    out.sort()
+    std.json.encode(out)
+}

@@ -1,5 +1,6 @@
 import * as Dialog from '@radix-ui/react-dialog';
 import { Link2, Plus } from 'lucide-react';
+import { browserHelp, refreshHelp, useServerCapabilities } from '../../lib/serverCapabilities';
 import { ChannelTestDialog } from '../../components/ChannelTestDialog';
 import { ApiKeyTestDialog } from '../../components/ApiKeyTestDialog';
 import { ChannelAnalyticsSheet } from '../../components/ChannelAnalyticsSheet';
@@ -13,6 +14,7 @@ import './components/ProviderList.css';
 import { VirtualModels } from './components/VirtualModels';
 
 export default function ChannelsPage() {
+  const features = useServerCapabilities();
   const core = useChannelsCore();
   const channelEditor = useChannelEditor(core);
   const virtualModelsState = useVirtualModels({
@@ -148,18 +150,30 @@ export default function ChannelsPage() {
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 z-[100] bg-black/50" />
           <Dialog.Content className="fixed left-1/2 top-1/2 z-[101] -translate-x-1/2 -translate-y-1/2 w-[440px] max-w-[90vw] max-h-[90dvh] overflow-auto bg-background border border-border rounded-xl p-6 space-y-4">
-            <Dialog.Title className="text-sm font-semibold">{importingToken ? '导入 Refresh Token' : '完成 OAuth 登录'}</Dialog.Title>
+            <Dialog.Title className="text-sm font-semibold">{importingToken ? (features.oauth_json_import ? '导入 OAuth 账号' : '导入 Refresh Token') : '完成 OAuth 登录'}</Dialog.Title>
             <Dialog.Description className="text-xs text-muted-foreground">
-              {importingToken ? '请在下方粘贴 refresh_token。' : '请在弹出的窗口中完成登录，然后粘贴授权码或完整回调 URL。'}
+              {importingToken && features.oauth_json_import ? <>
+                粘贴含 access_token 的账号 JSON，可包含 expires_at 和 refresh_token。请勿粘贴服务账号私钥。
+                {' '}{refreshHelp(features, formData?.engine || '')}
+                {' '}{browserHelp(features, formData?.engine || '')}
+              </> : importingToken ? '请在下方粘贴 refresh_token。'
+                : oauthManualState?.redirectUri
+                  ? '请在 5 分钟内完成登录，粘贴授权码或完整回调 URL。本机回调页面无法连接时，仍可复制地址栏中的完整 URL。'
+                  : '请在弹出的窗口中完成登录，然后粘贴授权码或完整回调 URL。'}
             </Dialog.Description>
             {importingToken ? (
-              <textarea aria-label="Refresh Token" value={importToken} onChange={e => setImportToken(e.target.value)}
+              <textarea aria-label={features.oauth_json_import ? 'OAuth 凭证' : 'Refresh Token'} value={importToken} onChange={e => setImportToken(e.target.value)}
                 placeholder={importPlaceholder} spellCheck={false}
                 className="w-full bg-muted border border-border rounded-lg p-3 text-sm font-mono outline-none focus:border-primary min-h-[80px] resize-none" />
             ) : (
-              <input type="text" aria-label="授权码或完整回调 URL" value={manualUrl} onChange={e => setManualUrl(e.target.value)}
+              <input type="password" aria-label="授权码或完整回调 URL" value={manualUrl} onChange={e => setManualUrl(e.target.value)}
                 placeholder="粘贴 Authentication Code 或完整回调 URL" autoComplete="off" spellCheck={false}
                 className="w-full bg-muted border border-border rounded-lg p-3 text-sm font-mono outline-none focus:border-primary" />
+            )}
+            {!importingToken && oauthManualState?.authUrl && (
+              <a href={oauthManualState.authUrl} target="_blank" rel="noopener noreferrer" className="block text-xs underline">
+                未弹出窗口？打开授权页面
+              </a>
             )}
             <div className="flex justify-end gap-2">
               <Dialog.Close disabled={importing || exchanging} className="text-sm px-3 py-1.5 rounded border border-border hover:bg-muted">取消</Dialog.Close>

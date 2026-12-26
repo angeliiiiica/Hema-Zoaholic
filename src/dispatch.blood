@@ -1,0 +1,214 @@
+namespace zoaholic
+
+priv fn gateway_dialect(path: str) -> str {
+    if path.starts_with("/v1beta/models/") || path.starts_with("/v1/models/") {
+        if path.ends_with(":generateContent") || path.ends_with(":streamGenerateContent") { return "gemini" }
+    }
+    match path {
+        "/v1/chat/completions" => "chat",
+        "/v1/responses" => "responses",
+        "/v1/messages" => "claude",
+        _ => if zoaholic.routing.passthrough_path(path) { "passthrough" } else { "" },
+    }
+}
+
+priv fn parse_model_path(path: str) -> str {
+    let parts = path.split_once("/models/") ?? return ""
+    let raw = parts.after
+    if raw.ends_with(":streamGenerateContent") {
+        return (raw.strip_suffix(":streamGenerateContent") ?? "").trim()
+    }
+    (raw.strip_suffix(":generateContent") ?? raw.clone()).trim()
+}
+
+priv fn caller(app: App, token: str, ip: str, now: i64) -> zoaholic.routing.Access needs { zoaholic.security.Crypto } {
+    // Imported keys do not open the gateway until setup also has an
+    // administrator. This gate covers the model catalog and WS upgrades.
+    if !zoaholic.admin.ready(app.config, app.identity) {
+        let blocked = zoaholic.routing.Access.default()
+        blocked.status = 503
+        blocked.error = "Initialization required. Please visit /setup."
+        return blocked
+    }
+    if token.contains(".") && zoaholic.security.verify_jwt(token, zoaholic.json.text(app.identity, "username"),
+        zoaholic.json.text(app.identity, "jwt_secret"), now / 1000) {
+        return zoaholic.routing.admin_access(app.config, ip)
+    }
+    zoaholic.routing.authenticate(app.config, token, ip)
+}
+
+priv fn needs_logs(path: str) -> bool {
+    path.starts_with("/v1/stats") || path.starts_with("/v1/logs") || path == "/v1/token_usage" ||
+        path == "/v1/backend_logs" || path == "/v1/outbound_logs" || path == "/v1/channel_key_rankings"
+}
+
+priv fn admin_request(req: zoaholic.net.Request, ip: str, mut app: App, db: zoaholic.store.Database,
+                      now: i64, mut out: zoaholic.net.Output) -> Option<Job>
+    needs { zoaholic.security.Crypto, zoaholic.store.SQLite, std.sys.Fs, std.sys.Stdio } {
+    let path = req.path.clone()
+    let login = path == "/auth/login" || path == "/setup/init"
+    if login && locked(app.failures, ip, now) {
+        out.problem(429, "Too many failed login attempts. Please try again later.")
+        return .None
+    }
+    let data = req.body.to_str() catch { std.Malformed { .. } => { out.problem(400, "Invalid UTF-8"); return .None } }
+    if !data.is_empty() && (!zoaholic.json.valid(data) || data.len() > zoaholic.store.CONFIG_LIMIT) {
+        out.problem(400, "Expected a valid JSON document")
+        return .None
+    }
+    if login && req.method == "POST" && !std.text.ascii_lower_str(req.content_type).starts_with("application/json") {
+        out.problem(415, "Expected application/json")
+        return .None
+    }
+    let logs = "[]"
+    if needs_logs(path) {
+        let access = caller(app, req.token, ip, now)
+        let jwt = zoaholic.security.verify_jwt(req.token, zoaholic.json.text(app.identity, "username"),
+            zoaholic.json.text(app.identity, "jwt_secret"), now / 1000)
+        if (jwt && zoaholic.routing.admin_allowed(app.config, ip)) ||
+           (access.status == 200 && (access.admin || path == "/v1/token_usage")) {
+            logs = db.logs() catch { zoaholic.store.Failure {} => { out.problem(503, "Request history unavailable"); return .None } }
+        }
+    }
+    let state_write = path == "/v1/api_keys/quota/reset" || path == "/v1/channels/key_status/re_enable"
+    let previous = if state_write { app.state.clone() } else { zoaholic.routing.new_state() }
+    let request = zoaholic.admin.Request {
+        method: req.method, path, query: req.query, body: data, token: req.token,
+        client_ip: ip, config: app.config, identity: app.identity, now: now / 1000, logs, oauth: app.oauth,
+        refresh_engines: app.options.refresh_engines, timeouts: app.options.timeouts, retain: app.options.retain
+    }
+    let reply = zoaholic.admin.handle(request, mut app.state, mut app.flows, app.options.clients)
+    if login && req.method == "POST" {
+        login_result(mut app.failures, ip, now, reply.status >= 200 && reply.status < 300)
+    }
+    if reply.status == 0 {
+        return channel_job(path, data, ip, mut app, now, mut out)
+    }
+    if reply.exchange is .Some(exchange) {
+        if path != "/v1/oauth/exchange" || req.method != "POST" ||
+           exchange.url != zoaholic.oauth.issuer(exchange.engine) || exchange.url.is_empty() {
+            out.problem(400, "Invalid exchange endpoint")
+            return .None
+        }
+        return .Some(Job { purpose: .InspectChannel, path: path.clone(), dialect: "", model: "",
+            exchange: .Some(exchange.clone()), access: zoaholic.routing.admin_access(app.config, ip), routes: [],
+            epoch: app.epoch, started: now })
+    }
+    if !persist_reply(reply, mut app, db, state_write) {
+        if state_write { app.state = previous }
+        out.problem(503, "Unable to persist changes")
+        return .None
+    }
+    if path == "/v1/oauth/batch_import" && reply.status == 200 {
+        out.reply(200, "application/x-ndjson", reply.body)
+    } else { out.json(reply.status, reply.body) }
+    .None
+}
+
+priv fn dispatch(req: zoaholic.net.Request, peer: str, mut app: App, db: zoaholic.store.Database,
+                 now: i64, mut out: zoaholic.net.Output) -> Option<Job>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, zoaholic.store.SQLite, zoaholic.security.Crypto } {
+    let path = req.path.clone()
+    let read = req.method == "GET" || req.method == "HEAD"
+    let ip = client_address(peer, req, app.options.trusted)
+    out.cors = cors(req.origin, app.options.origins)
+    if req.method == "OPTIONS" {
+        if out.cors.is_empty() && !req.origin.is_empty() { out.problem(403, "Origin not allowed") }
+        else { out.reply(204, "", "") }
+        return .None
+    }
+    if read && (path == "/-/health" || path == "/healthz" || path == "/readyz") {
+        check_health(path, app, now, mut out)
+        return .None
+    }
+    if !zoaholic.routing.global_allowed(app.config, ip) {
+        out.problem(403, "Access denied")
+        return .None
+    }
+    if read && !path.starts_with("/v1/") && !path.starts_with("/v1beta/") &&
+       !path.starts_with("/auth/") && !path.starts_with("/setup/") {
+        serve_static(path, app.options.assets, mut out)
+        return .None
+    }
+    let models = read && (path == "/v1/models" || path == "/v1beta/models" ||
+        path.starts_with("/v1/models/") || path.starts_with("/v1beta/models/"))
+    let dialect = gateway_dialect(path)
+    if !models && dialect.is_empty() { return admin_request(req, ip, mut app, db, now, mut out) }
+    if !models && req.method != "POST" { out.problem(405, "Method not allowed", dialect); return .None }
+    let access = caller(app, req.token, ip, now)
+    if access.status != 200 {
+        out.problem(access.status, access.error, dialect)
+        return .None
+    }
+    if models { return catalog_job(req, move access, app, now, mut out) }
+    if !app.healthy { out.problem(503, "Storage unavailable", dialect); return .None }
+    let .Some(job) = generation_job(req, move access, dialect, mut app, now, mut out) else { return .None }
+    job.id = zoaholic.security.random_token()
+    .Some(job)
+}
+
+
+priv fn persist_reply(reply: zoaholic.admin.Reply, mut app: App, db: zoaholic.store.Database,
+                      state_write: bool) -> bool needs { std.sys.Fs, std.sys.Stdio, zoaholic.store.SQLite } {
+    if reply.status >= 200 && reply.status < 300 &&
+       (!reply.config.is_empty() || !reply.identity.is_empty() || !reply.logs.is_empty() || !reply.oauth.is_empty() || state_write) {
+        let state_data = zoaholic.routing.save_state(app.state)
+        let update = zoaholic.store.Changes {
+            config: reply.config.clone(), identity: reply.identity.clone(), routing: state_data, logs: reply.logs.clone(), oauth: reply.oauth.clone()
+        }
+        if (try db.save(update)).is_err() {
+            app.healthy = false
+            return false
+        }
+        if !reply.oauth.is_empty() {
+            app.oauth = reply.oauth.clone()
+            app.refresh.changed()
+            app.epoch += 1
+        }
+        if !reply.identity.is_empty() {
+            app.identity = session_identity(reply.identity, app.options.session_key)
+        }
+        if !reply.config.is_empty() {
+            app.config = reply.config.clone()
+            app.cleanup.next_check = 0
+            app.tiers = Map.new()
+            zoaholic.routing.reconcile(mut app.state, app.config)
+            app.epoch += 1
+            if !write_snapshot(app.options.sync_path, app.config) {
+                std.sys.Stdio.eprintln("Configuration committed to the database. Optional file export failed.")
+            }
+        }
+        app.healthy = true
+    }
+    true
+}
+
+/// An exchange belongs to exactly one authenticated action and one issuer.
+/// Its form and response never participate in normal routing or logging.
+priv fn exchange_step(mut job: Job, mut app: App, db: zoaholic.store.Database, now: i64,
+                      mut out: zoaholic.net.Output) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, zoaholic.net.IO, zoaholic.store.SQLite, zoaholic.security.Crypto } {
+    let .Some(exchange) = job.exchange else { out.problem(400, "No exchange"); return false }
+    if job.epoch != app.epoch {
+        release_transfer(mut job)
+        out.problem(409, "Configuration changed. Please restart authorization.")
+        return false
+    }
+    if job.handle == 0 {
+        let request = zoaholic.net.Upstream {
+            url: exchange.url.clone(), headers: exchange.headers.clone(), timeout: 30000, restricted: true
+        }
+        job.handle = request.start(exchange.payload)
+        if job.handle == 0 { out.problem(502, "Authorization unavailable"); return false }
+    }
+    let read = zoaholic.net.pull(job.handle, mut job.body, 131072)
+    let rc = zoaholic.net.IO.result(job.handle)
+    if read && rc < 0 { return true }
+    let status = if read && rc == 0 { zoaholic.net.IO.status(job.handle) } else { 502i32 }
+    let body = job.body.to_str() ?? ""
+    release_transfer(mut job)
+    let result = zoaholic.admin.exchange_result(exchange, status, body, app.config, now / 1000, app.oauth)
+    if !persist_reply(result, mut app, db, false) { out.problem(503, "Account could not be saved") }
+    else { out.json(result.status, result.body) }
+    false
+}

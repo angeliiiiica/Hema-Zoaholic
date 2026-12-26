@@ -1,0 +1,73 @@
+namespace zoaholic.dialect
+
+test "opt-in legacy prefill splits JSON and generated SSE including native Claude" {
+    let body = r#"{"content":[{"type":"text","text":"<ThInKing>思考</THINKING>回答"}],"stop_reason":"end_turn"}"#
+    let plain = response(body, "claude", "chat", "display") ?? ""
+    assert plain.contains("<ThInKing>")
+    for target in ["chat", "claude", "gemini", "responses"] {
+        let ctx = Context { source: "claude", target: target.clone(), model: "display", legacy_thinking: true }
+        let converted = response_with(body, ctx) ?? ""
+        assert !converted.contains("<ThInKing>") && !converted.contains("</THINKING>")
+        let parsed = parse_json(converted)
+        let .Some(reply) = read_reply(node(parsed), target) else { assert false; return }
+        assert reply.choices[0].blocks[0].kind == "thinking"
+        assert reply.choices[0].blocks[0].text == "思考"
+        assert reply.choices[0].blocks[1].kind == "text"
+        assert reply.choices[0].blocks[1].text == "回答"
+        let wire = stream_json_with(body, ctx) ?? ""
+        let rebuilt = parse_json(aggregate(wire, target, "chat", "display") ?? "")
+        let message = node(rebuilt).get("choices").at(0).get("message")
+        assert message.text("reasoning_content") == "思考" && message.text("content") == "回答"
+    }
+}
+
+priv fn text_delta(index: u64, text: str) -> str {
+    let delta = obj([("content", string(text))])
+    let item = obj([("index", index_num(index)), ("delta", delta)])
+    sse("", obj([("choices", list([item]))]))
+}
+
+test "legacy thinking tracks each choice and split tags across events" {
+    let ctx = Context { source: "chat", target: "chat", model: "alias", legacy_thinking: true }
+    let s = stream_with(ctx)
+    let output = s.feed_bytes(text_delta(0, "<thi"))
+    assert output.is_empty()
+    output.push(s.feed_bytes(text_delta(0, "nking>分析</think")))
+    assert output.contains("分析") && !output.contains("</think")
+    output.push(s.feed_bytes(text_delta(1, "silent<")))
+    output.push(s.feed_bytes(text_delta(0, "ing>✓")))
+    output.push(s.feed_bytes(text_delta(1, "/thi")))
+    output.push(s.feed_bytes(text_delta(1, "nking>ok")))
+    output.push(s.feed_bytes("data: [DONE]\n\n"))
+    assert s.done && !s.failed
+    let result = parse_json(aggregate(output, "chat", "chat", "alias") ?? "")
+    let choices = node(result).get("choices")
+    assert choices.count() == 2
+    assert choices.at(0).get("message").text("reasoning_content") == "分析"
+    assert choices.at(0).get("message").text("content") == "✓"
+    assert choices.at(1).get("message").text("reasoning_content") == "silent"
+    assert choices.at(1).get("message").text("content") == "ok"
+}
+
+test "legacy prefill flushes an unfinished possible marker without truncating Unicode" {
+    let ctx = Context { source: "chat", target: "chat", model: "alias", legacy_thinking: true }
+    let s = collector(ctx)
+    let _ = s.feed_bytes(text_delta(0, "☀</th"))
+    let _ = s.feed_bytes("data: [DONE]\n\n")
+    let result = parse_json(s.assembled() ?? "")
+    assert node(result).get("choices").at(0).get("message").text("reasoning_content") == "☀</th"
+}
+
+test "Gemini transport wrappers unwrap before native, cross-dialect and streaming output" {
+    let body = r#"{"extra":"envelope","response":{"responseId":"x","modelVersion":"private","candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1}}}"#
+    assert usage(body, "gemini").total == 3
+    for target in ["gemini", "chat", "claude", "responses"] {
+        let reply = response(body, "gemini", target, "display") ?? ""
+        assert reply.contains("ok") && reply.contains("display")
+        assert !reply.contains("envelope") && !reply.contains("private")
+        let converted = every_byte("data: $body\n\n", "gemini", target)
+        assert !converted.contains("envelope") && !converted.contains("private")
+        let result = aggregate(converted, target, "chat", "display") ?? ""
+        assert result.contains("ok") && usage(result, "chat").total == 3
+    }
+}

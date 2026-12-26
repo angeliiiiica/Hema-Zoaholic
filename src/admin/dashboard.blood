@@ -1,0 +1,162 @@
+namespace zoaholic.admin
+
+priv fn bucket_seconds(range: Window) -> i64 {
+    let span = range.end - range.start
+    for step in [60i64, 300, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400] {
+        if span <= step * 100 { return step }
+    }
+    ((span + 8_639_999) / 8_640_000) * 86400
+}
+
+priv fn bucket_time(timestamp: i64, step: i64, offset: i64) -> i64 {
+    std.i64.div_floor(timestamp + offset, step) * step - offset
+}
+
+priv fn string_or_null(value: str) -> str {
+    if value.is_empty() { "null" } else { zoaholic.json.quote(value) }
+}
+
+priv fn key_label(meta: KeyMeta) -> str {
+    let label = fallback(meta.name, meta.prefix)
+    "{\"key_hash\":${zoaholic.json.quote(meta.hash)},\"label\":${zoaholic.json.quote(label)},\"key_prefix\":${zoaholic.json.quote(meta.prefix)},\"name\":${string_or_null(meta.name)},\"group\":${string_or_null(meta.group)}}"
+}
+
+priv fn dashboard_options(groups: Groups, data: History, keys: bool) -> str {
+    let rows: Vec<str> = []
+    for group in ranked(groups) {
+        if keys {
+            if data.meta.get_view(group.name) is .Some(key) { rows.push(key_label(key)) }
+        } else { rows.push(zoaholic.json.quote(group.name)) }
+    }
+    zoaholic.json.array(rows)
+}
+
+priv fn dashboard_rows(list: Vec<Group>, data: History, field: str, with_model: bool) -> str {
+    let rows: Vec<str> = []
+    for group in list {
+        if rows.len() == 200 { break }
+        let item = metrics(group.totals)
+        if field == "key" {
+            let .Some(key) = data.meta.get_view(group.name) else { continue }
+            item = zoaholic.json.merge(item, key_label(key))
+            item = zoaholic.json.set(item, "last_used", zoaholic.json.quote(iso_time(group.totals.last)))
+        } else {
+            item = zoaholic.json.set(item, field, zoaholic.json.quote(group.name))
+        }
+        if with_model { item = zoaholic.json.set(item, "model", zoaholic.json.quote(group.detail)) }
+        rows.push(move item)
+    }
+    zoaholic.json.array(rows)
+}
+
+priv struct DashboardBuckets {
+    first: i64
+    step: i64
+    offset: i64
+    series: Vec<Totals>
+    by_model: Map<(str, u64), i64> = Map.new()
+}
+
+priv fn dashboard_buckets(range: Window, offset: i64) -> DashboardBuckets {
+    let step = bucket_seconds(range)
+    let first = bucket_time(range.start, step, offset)
+    let last = bucket_time(range.end, step, offset)
+    let n = ((last - first) / step + 1).to_u64()
+    DashboardBuckets { first, step, offset, series: Vec.filled(n, Totals {}) }
+}
+
+priv fn bucket_add(mut buckets: DashboardBuckets, row: Sample) {
+    let stamp = bucket_time(row.time, buckets.step, buckets.offset)
+    let index = ((stamp - buckets.first) / buckets.step).to_u64()
+    observe(mut buckets.series[index], row)
+    let key = (row.model.clone(), index)
+    let count = buckets.by_model.lookup(key) ?? 0
+    buckets.by_model.insert(move key, count + 1)
+}
+
+priv fn series_json(buckets: DashboardBuckets, model_rows: Vec<Group>) -> str {
+    let series: Vec<str> = []
+    for i in 0..buckets.series.len() {
+        let t = buckets.first + i.to_i64() * buckets.step
+        series.push(zoaholic.json.set(metrics(buckets.series[i]), "t", "$t"))
+    }
+    let names: Vec<str> = []
+    let requests: Vec<zoaholic.json.Field> = []
+    for model in model_rows {
+        if names.len() == 5 { break }
+        if model.name.is_empty() { continue }
+        names.push(model.name.clone())
+        let counts: Vec<i64> = []
+        for i in 0..buckets.series.len() {
+            counts.push(buckets.by_model.lookup((model.name.clone(), i)) ?? 0)
+        }
+        requests.push(zoaholic.json.Field { key: model.name.clone(), value: std.json.encode(counts) })
+    }
+    let models = "{\"models\":${std.json.encode(names)},\"requests\":${zoaholic.json.object(requests)}}"
+    "\"bucket_seconds\":${buckets.step},\"timeseries\":${zoaholic.json.array(series)},\"model_timeseries\":$models"
+}
+
+priv fn dashboard(data: History, query: str, range: Window) -> Reply {
+    let offset = param_int(query, "tz_offset_minutes", 0)
+    if offset < -840 || offset > 840 { return problem(422, "Invalid timezone offset") }
+    let providers = csv_list(query, "provider")
+    let models = csv_list(query, "model")
+    let hashes = csv_list(query, "key")
+    for item in mut hashes { item = std.text.ascii_lower_str(item) }
+    let provider_options = Groups {}
+    let model_options = Groups {}
+    let key_options = Groups {}
+    let by_provider = Groups {}
+    let by_provider_model = Groups {}
+    let by_model = Groups {}
+    let by_key = Groups {}
+    let by_key_model = Groups {}
+    let endpoints = Groups {}
+    let health = Groups {}
+    let summary = Totals {}
+    let samples: Vec<f64> = []
+    let buckets = dashboard_buckets(range, offset * 60)
+    for row in data.rows {
+        if row.time < range.start || row.time > range.end { continue }
+        // Option menus use the complete date range, independent of filters.
+        if !row.provider.is_empty() { collect(mut provider_options, row.provider, "", row) }
+        if !row.model.is_empty() { collect(mut model_options, row.model, "", row) }
+        if !row.key.is_empty() { collect(mut key_options, row.key, "", row) }
+        if !hashes.is_empty() {
+            let .Some(meta) = data.meta.get_view(row.key) else { continue }
+            if !hashes.contains(meta.hash) { continue }
+        }
+        if !models.is_empty() && !models.contains(row.model) { continue }
+        attempts(mut health, row, false, providers)
+        if !selector_matches(row, providers, models) { continue }
+        observe(mut summary, row)
+        if row.first > 0.0 { samples.push(row.first) }
+        collect(mut by_provider, row.provider, "", row)
+        collect(mut by_provider_model, row.provider, row.model, row)
+        collect(mut by_model, row.model, "", row)
+        collect(mut endpoints, row.endpoint, "", row)
+        if !row.key.is_empty() {
+            collect(mut by_key, row.key, "", row)
+            collect(mut by_key_model, row.key, row.model, row)
+        }
+        bucket_add(mut buckets, row)
+    }
+    let p90 = "null"
+    if !samples.is_empty() {
+        samples.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+        p90 = rounded(samples[(samples.len() - 1) * 9 / 10], 1e4)
+    }
+    let totals = zoaholic.json.set(metrics(summary), "p90_ttft", p90)
+    let model_rows = ranked(by_model)
+    let result = "{\"start_datetime\":\"${iso_time(range.start)}\",\"end_datetime\":\"${iso_time(range.end)}\",\"summary\":$totals,"
+    result.push(series_json(buckets, model_rows))
+    result.push(",\"health\":${success_rows(health, true)},\"endpoints\":${count_rows(endpoints, "endpoint", 10)}")
+    result.push(",\"breakdowns\":{\"provider_model\":${dashboard_rows(ranked(by_provider_model), data, "provider", true)}")
+    result.push(",\"provider\":${dashboard_rows(ranked(by_provider), data, "provider", false)}")
+    result.push(",\"model\":${dashboard_rows(model_rows, data, "model", false)}")
+    result.push(",\"key\":${dashboard_rows(ranked(by_key), data, "key", false)}")
+    result.push(",\"key_model\":${dashboard_rows(ranked(by_key_model), data, "key", true)}}")
+    result.push(",\"options\":{\"providers\":${dashboard_options(provider_options, data, false)}")
+    result.push(",\"models\":${dashboard_options(model_options, data, false)},\"keys\":${dashboard_options(key_options, data, true)}}}")
+    ok(move result)
+}

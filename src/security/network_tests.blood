@@ -1,0 +1,17 @@
+namespace zoaholic.security
+
+test "matches legacy API key ids" {
+    assert legacy_id(" fixture ") == "adf176dd-3286-5ade-90b0-63a3ec0b15d9"
+}
+
+test "network prefixes include IPv6 non-byte boundaries" {
+    assert valid_network("::1")
+    assert !valid_network("192.0.2.0/33")
+    assert !valid_network("::/1/2")
+    assert in_network("192.0.2.1", "192.0.2.23/24")
+    assert in_network("192.0.2.1", "0.0.0.0/0")
+    assert !in_network("192.0.2.129", "192.0.2.1/25")
+    assert in_network("2001:db8:7fff::", "2001:db8::/33")
+    assert !in_network("2001:db8:8000::", "2001:db8::/33")
+    assert !in_network("::1", "0.0.0.0/0")
+}

@@ -1,0 +1,143 @@
+namespace zoaholic.dialect
+
+priv fn translated(body: str, source: str, target: str) -> std.json.Value {
+    let value = request(body, source, target, "upstream", true)
+    assert value.is_some()
+    parse_json(value ?? "")
+}
+
+test "all four request dialects preserve text, leading instructions and aliases" {
+    let fixtures: Vec<(str, str)> = [
+        ("chat", r#"{"model":"alias","messages":[{"role":"developer","content":"rule"},{"role":"user","content":"你好"}],"temperature":0.7}"#),
+        ("claude", r#"{"system":[{"type":"text","text":"rule"}],"messages":[{"role":"user","content":"你好"}],"temperature":0.7}"#),
+        ("gemini", r#"{"systemInstruction":{"parts":[{"text":"rule"}]},"contents":[{"role":"user","parts":[{"text":"你好"}]}],"generationConfig":{"temperature":0.7}}"#),
+        ("responses", r#"{"instructions":"rule","input":"你好","temperature":0.7}"#),
+    ]
+    for source in fixtures {
+        for target in ["chat", "claude", "gemini", "responses"] {
+            let output = translated(source.1, source.0, target)
+            assert output.encode().contains("你好")
+            assert output.encode().contains("rule")
+            assert output.encode().contains("0.7")
+            let body = node(output)
+            if target == "gemini" {
+                assert !body.get("model").exists() && !body.get("stream").exists()
+                assert body.get("contents").at(0).get("parts").at(0).text("text") == "你好"
+                assert body.get("systemInstruction").get("parts").at(0).text("text") == "rule"
+            } else {
+                assert body.text("model") == "upstream" && body.get("stream").boolean()
+                if target == "chat" { assert body.get("stream_options").get("include_usage").boolean() }
+            }
+        }
+    }
+    assert request("invalid", "chat", "chat", "model", false).is_none()
+    assert request("[]", "claude", "chat", "model", false).is_none()
+    assert request("{}", "unknown", "chat", "model", false).is_none()
+}
+
+test "native passthrough preserves extensions and replaces duplicate model fields" {
+    let input = r#"{"model":"old","stream":false,"model":"other","messages":[],"extensions":{"n":9007199254740993},"stream_options":{"custom":true}}"#
+    let output = translated(input, "chat", "chat")
+    assert output.encode().contains("9007199254740993")
+    assert !output.encode().contains("old") && !output.encode().contains("other")
+    assert node(output).get("stream_options").get("custom").boolean()
+    let plain = request(input, "chat", "chat", "new", false) ?? ""
+    assert !plain.contains("stream_options")
+}
+
+test "Gemini allowed names narrow declarations without widening malformed allowlists" {
+    let input = r#"{"contents":[{"parts":[{"text":"call"}]}],"tools":[{"function_declarations":[{"name":"one"},{"name":"two"},{"name":"three"}]}],"tool_config":{"function_calling_config":{"mode":"ANY","allowed_function_names":["two"]}}}"#
+    let a = translated(input, "gemini", "chat")
+    assert node(a).get("tools").count() == 1
+    assert node(a).get("tools").at(0).get("function").text("name") == "two"
+    assert node(a).get("tool_choice").get("function").text("name") == "two"
+    let b = translated(input, "gemini", "claude")
+    assert node(b).get("tool_choice").text("type") == "tool"
+    assert node(b).get("tool_choice").text("name") == "two"
+    let multi = translated(input.replace("[\"two\"]", "[\"three\",\"one\"]"), "gemini", "chat")
+    assert node(multi).text("tool_choice") == "required"
+    assert node(multi).get("tools").count() == 2
+    assert node(multi).get("tools").at(0).get("function").text("name") == "one"
+    for bad in ["[]", "[null]", "\"two\"", "[\"unknown\"]", "[\"\"]"] {
+        assert request(input.replace("[\"two\"]", bad), "gemini", "chat", "name", false).is_none()
+    }
+}
+
+test "parallel Gemini function results retain call IDs, signatures and text" {
+    let input = r#"{"contents":[{"role":"model","parts":[{"text":"checking"},{"functionCall":{"name":"lookup","args":{"a":1}},"thoughtSignature":"sig1"},{"functionCall":{"name":"lookup","args":{"a":2}},"thoughtSignature":"sig2"}]},{"role":"user","parts":[{"functionResponse":{"name":"lookup","response":{"n":1,"media_ref_0":"internal"}}},{"functionResponse":{"name":"lookup","response":{"n":2}}}]}]}"#
+    let chat = translated(input, "gemini", "chat")
+    let messages = node(chat).get("messages")
+    let calls = messages.at(0).get("tool_calls")
+    assert messages.at(0).text("content") == "checking"
+    assert calls.at(0).text("id").ends_with("__thought__sig1")
+    assert calls.at(1).text("id").ends_with("__thought__sig2")
+    assert messages.at(1).text("tool_call_id") == calls.at(0).text("id")
+    assert messages.at(2).text("tool_call_id") == calls.at(1).text("id")
+    assert !chat.encode().contains("internal")
+    let roundtrip = translated(chat.encode(), "chat", "gemini")
+    let contents = node(roundtrip).get("contents")
+    assert contents.at(0).get("parts").at(1).text("thoughtSignature") == "sig1"
+    assert contents.at(1).get("parts").at(1).get("functionResponse").get("response").get("n").integer() == 2
+}
+
+test "Responses reasoning and structured tool output survive Chat conversion" {
+    let input = r#"{"input":[{"role":"user","content":[{"type":"input_text","text":"run"}]},{"type":"reasoning","summary":[{"type":"summary_text","text":"plan"}]},{"type":"function_call","call_id":"c","name":"calc","arguments":{"x":2}},{"type":"function_call_output","call_id":"c","output":{"answer":4}}]}"#
+    let chat = translated(input, "responses", "chat")
+    let m = node(chat).get("messages")
+    assert m.count() == 3
+    assert m.at(1).text("reasoning_content") == "plan"
+    assert m.at(1).get("tool_calls").at(0).get("function").text("arguments") == r#"{"x":2}"#
+    assert m.at(2).text("content") == r#"{"answer":4}"#
+    let responses = translated(chat.encode(), "chat", "responses")
+    assert node(responses).get("input").at(1).text("type") == "function_call"
+    assert node(responses).get("input").at(2).text("type") == "function_call_output"
+}
+
+test "Claude content blocks retain images, files, text, and paired tool results" {
+    let input = r#"{"messages":[{"role":"user","content":[{"type":"text","text":"see"},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"QQ=="}},{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"Qg=="}}]},{"role":"assistant","content":[{"type":"text","text":"look"},{"type":"tool_use","name":"read","id":"a","input":{"n":2}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"ok"}]}]}]}"#
+    let chat = translated(input, "claude", "chat")
+    let m = node(chat).get("messages")
+    assert m.at(0).get("content").at(1).get("image_url").text("url") == "data:image/jpeg;base64,QQ=="
+    assert m.at(0).get("content").at(2).get("file").text("file_data") == "data:application/pdf;base64,Qg=="
+    assert m.at(1).text("content") == "look"
+    assert m.at(1).get("tool_calls").at(0).text("id") == "a"
+    assert m.at(2).text("content") == "ok"
+    let gemini = translated(chat.encode(), "chat", "gemini")
+    let parts = node(gemini).get("contents").at(0).get("parts")
+    assert parts.at(1).get("inlineData").text("data") == "QQ=="
+    assert parts.at(2).get("inlineData").text("mimeType") == "application/pdf"
+}
+
+test "Claude maps stop and tool choice, disallows forced tools during thinking" {
+    let input = r#"{"messages":[{"role":"user","content":"start"},{"role":"tool","tool_call_id":"missing","content":"stale"}],"tools":[{"type":"function","function":{"name":"lookup"}}],"tool_choice":"required","parallel_tool_calls":false,"stop":"stop","thinking":{"type":"enabled","budget_tokens":2048}}"#
+    let native = translated(input, "chat", "claude")
+    let body = node(native)
+    assert !body.get("parallel_tool_calls").present()
+    assert body.get("tool_choice").text("type") == "auto"
+    assert body.get("tool_choice").get("disable_parallel_tool_use").boolean()
+    assert body.get("stop_sequences").at(0).value() == "stop"
+    assert body.get("messages").at(1).get("content").at(0).text("type") == "text"
+    assert body.get("messages").at(1).get("content").at(0).text("text") == "stale"
+}
+
+test "Gemini generation config, explicit Google options and mid-history instructions" {
+    let input = r#"{"messages":[{"role":"developer","content":"first"},{"role":"system","content":"next"},{"role":"user","content":"hi"},{"role":"system","content":"later"}],"max_tokens":30,"stop":"end","response_format":{"type":"json_schema","json_schema":{"schema":{"type":"object","properties":{"key":{"const":"value"}}}}},"extra_body":{"google":{"cached_content":"cached","thinking_config":{"include_thoughts":true},"tool_config":{"function_calling_config":{"mode":"NONE"}}}}}"#
+    let output = translated(input, "chat", "gemini")
+    let root = node(output)
+    let g = root.get("generationConfig")
+    assert root.get("systemInstruction").get("parts").at(0).text("text") == "first\n\nnext"
+    assert root.get("contents").at(1).get("parts").at(0).text("text") == "later"
+    assert root.text("cachedContent") == "cached"
+    assert root.get("toolConfig").get("functionCallingConfig").text("mode") == "NONE"
+    assert g.get("thinkingConfig").get("includeThoughts").boolean()
+    assert g.get("stopSequences").at(0).value() == "end"
+    assert g.get("maxOutputTokens").integer() == 30
+    assert g.text("responseMimeType") == "application/json"
+    assert g.get("responseSchema").get("properties").get("key").get("enum").at(0).value() == "value"
+}
+
+test "Gemini accepts a single content object outside native passthrough" {
+    let input = r#"{"contents":{"role":"user","parts":[{"text":"one turn"}]}}"#
+    let output = translated(input, "gemini", "chat")
+    assert node(output).get("messages").at(0).text("content") == "one turn"
+}
